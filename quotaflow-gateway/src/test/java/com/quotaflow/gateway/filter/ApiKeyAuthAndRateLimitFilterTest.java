@@ -6,6 +6,7 @@ import com.quotaflow.common.constant.QuotaFlowConstants;
 import com.quotaflow.common.dto.ApiKeyVerifyResult;
 import com.quotaflow.gateway.service.GatewayApiKeyVerifier;
 import com.quotaflow.gateway.service.ReactiveRpmRateLimiter;
+import com.quotaflow.gateway.service.ReactiveTpmRateLimiter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -127,5 +128,37 @@ class ApiKeyAuthAndRateLimitFilterTest {
         assertEquals("1", downstreamHeaders.getFirst(QuotaFlowConstants.HEADER_TENANT_ID));
         assertEquals("1", downstreamHeaders.getFirst(QuotaFlowConstants.HEADER_API_KEY_ID));
         assertEquals("2000000", downstreamHeaders.getFirst(QuotaFlowConstants.HEADER_ALERT_THRESHOLD));
+    }
+
+    @Test
+    void rejectsWhenTpmTokenBucketExceededWith429() {
+        ReactiveTpmRateLimiter tpmLimiter = org.mockito.Mockito.mock(ReactiveTpmRateLimiter.class);
+        ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        ApiKeyAuthAndRateLimitFilter dualFilter = new ApiKeyAuthAndRateLimitFilter(
+                keyVerifier, rateLimiter, tpmLimiter, mapper, null, "test-admin-secret"
+        );
+
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/v1/chat/completions")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer qf_live_tpm")
+                        .header(QuotaFlowConstants.HEADER_ESTIMATED_TOKENS, "5000")
+                        .build()
+        );
+        when(keyVerifier.verify("qf_live_tpm")).thenReturn(Mono.just(
+                new ApiKeyVerifyResult(true, 3L, 1L, "Team-A", "qf_live_...tpm", 60, 2000, 1_000_000L, "ACTIVE")
+        ));
+        when(rateLimiter.check(eq(3L), eq(60), anyString()))
+                .thenReturn(Mono.just(new ReactiveRpmRateLimiter.RateLimitDecision(true, 59)));
+        when(tpmLimiter.estimatePromptTokens(any())).thenReturn(5000);
+        when(tpmLimiter.check(3L, 2000, 5000))
+                .thenReturn(Mono.just(new ReactiveTpmRateLimiter.TpmDecision(false, 1200, 5000)));
+
+        StepVerifier.create(dualFilter.filter(exchange, chain)).verifyComplete();
+
+        assertEquals(429, exchange.getResponse().getStatusCode().value());
+        assertEquals("2000", exchange.getResponse().getHeaders().getFirst("X-RateLimit-Limit-Tokens"));
+        assertEquals("1200", exchange.getResponse().getHeaders().getFirst("X-RateLimit-Remaining-Tokens"));
+        assertEquals("10", exchange.getResponse().getHeaders().getFirst("Retry-After"));
+        verify(chain, never()).filter(any());
     }
 }

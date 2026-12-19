@@ -4,13 +4,13 @@
 
 **多租户 AI API 网关 · 实时微美元计量计费微服务底座**
 
-Redis Lua 两阶段预扣/结算 · SSE 流式计费 · Redisson 锁与账实对账 · 20 万行 MySQL 游标深分页调优 · Outbox 与延迟队列兜底
+Redis Lua 两阶段预扣/结算 · SSE 断连防白嫖部分结算 · Java 21 虚拟线程 · 多实例 `SKIP LOCKED` Outbox · 三态半开熔断器 · Caffeine+Redis Pub/Sub 多级缓存 · RPM+TPM 双维限流
 
 [![CI](https://github.com/lifuxiaojiedegou/QuotaFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lifuxiaojiedegou/QuotaFlow/actions/workflows/ci.yml)
 [![Java 21 + Spring Boot 3.5](https://img.shields.io/badge/Backend-Java%2021%20%2B%20Spring%20Boot%203.5%20%2B%20Spring%20Cloud%202025-6DB33F?logo=springboot&logoColor=white)](pom.xml)
 [![React 19 + TypeScript](https://img.shields.io/badge/Console-React%2019%20%2B%20TypeScript%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
-[![Tests](https://img.shields.io/badge/Tests-36%20单测%20%2B%2012%20真实中间件集成-2EA043)](.github/workflows/ci.yml)
-[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20行覆盖率-69.29%25%20(计费%2077.84%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
+[![Tests](https://img.shields.io/badge/Tests-39%20单测%20%2B%2018%20真实中间件集成-2EA043)](.github/workflows/ci.yml)
+[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20行覆盖率-68.75%25%20(网关%2076.67%25%20%C2%B7%20计费%2074.51%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![MySQL 8.4 200K Pagination](https://img.shields.io/badge/20万行深分页-95.2ms%20%E2%86%92%200.05ms-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-2496ED?logo=docker&logoColor=white)](docker/docker-compose.full.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -34,10 +34,10 @@ Redis Lua 两阶段预扣/结算 · SSE 流式计费 · Redisson 锁与账实对
 ```mermaid
 flowchart TB
     Client["OpenAI SDK / AI 应用 / Web 控制台"]
-    Gateway["quotaflow-gateway (:8080)<br/>API Key 鉴权 · X-Admin-Token · Lua 滑动窗口限流 · 防伪造头"]
-    Tenant["quotaflow-tenant-service (:8081)<br/>租户 · Key(SHA-256) · 模型定价 · 上游渠道 · Cache Aside"]
-    Billing["quotaflow-billing-service (:8082)<br/>Lua 两阶段计费 · SSE 流式透传 · 渠道熔断 · Outbox · Redisson 对账"]
-    Ledger["quotaflow-ledger-service (:8083)<br/>双层幂等消费 · Keyset 游标分页 · 告警冷却 · 超时回滚 · DLQ"]
+    Gateway["quotaflow-gateway (:8080)<br/>Caffeine L1 + Redis L2 Pub/Sub · Lua RPM + TPM · 防伪造头 · Prometheus"]
+    Tenant["quotaflow-tenant-service (:8081)<br/>租户 · Key(SHA-256) · Pub/Sub 失效广播 · 定价 · 渠道 · 虚拟线程"]
+    Billing["quotaflow-billing-service (:8082)<br/>Lua 预扣/结算 · SSE 断连部分计费 · 三态熔断 · SKIP LOCKED Outbox · 虚拟线程"]
+    Ledger["quotaflow-ledger-service (:8083)<br/>双层幂等消费 · Keyset 分页 · DLQ 安全回放 · 延迟回滚 · MDC 链路"]
     Upstream["Upstream LLM Channels<br/>内置 Mock 主备渠道 · 任意 OpenAI 兼容上游"]
 
     Redis[("Redis 7.4<br/>Lua 原子账本 · ZSET 限流 · 熔断冷却")]
@@ -75,16 +75,20 @@ flowchart TB
 
 ## 为什么这样设计？
 
-QuotaFlow 不止步于简单转发代理，而是针对多租户 AI 计费中 6 类真实生产故障模式给出可验证的工程实现：
+QuotaFlow 不止步于简单转发代理，而是直面多租户 AI 网关在线上高并发运行时的 **10 类真实生产故障模式**，每项均有可验证源码与真实中间件集成测试兜底：
 
-| 生产故障模式 | 常见 Demo / 单机方案痛点 | QuotaFlow 落地实现与实测结果 |
+| 生产故障模式 | 常见 Demo / 朴素代理痛点 | QuotaFlow 落地实现与实测结果 |
 | :--- | :--- | :--- |
 | **高并发超扣与浮点精度漂移** | 应用内存读改写余额，且用 `double` 计算金额产生精度误差 | 统一使用 `long` 微美元整数（`1 USD = 1,000,000`）+ 三段式原子 Lua 脚本（`reserve` → `settle` → `rollback`）；**50 线程极限并发抢扣**精确 **10 成功 / 40 余额不足 / 余额精确归 0** |
+| **SSE 半路断连白嫖资损 & 慢上游拖垮线程池** | 客户端吐出 2K Token 后强断，`IOException` 触发全额回滚且误伤上游熔断；长连接 SSE 很快打满 Tomcat 200 线程 | 精准区分「首包前上游失败（切备/全额回滚）」与「吐出部分 Token 后客户端断开（`ClientDisconnectDuringStreamException` → **`PARTIAL` 按实部分结算**，不误判上游故障）」；全服务启用 **Java 21 虚拟线程** + 共享连接池 `HttpClient` 隔离长连接 |
+| **多副本 Outbox 重复抢单 & InnoDB 锁放大** | 多实例同时扫出相同 `PENDING` 行重复投递；`OR` + `ORDER BY id` 触发 `Using filesort` 锁死整表 | 2-Phase Claim（短事务抢占 `PROCESSING` + 30s 租约，网络发送不占 DB 锁），使用 `FORCE INDEX (idx_outbox_status_retry)` 按 `(status, next_retry_at, id)` 索引顺序执行 **`FOR UPDATE SKIP LOCKED`**；实测双并发事务 **3+3 完全互斥零阻塞**，配套 **DLQ 查询与安全回放接口**（修复失败回滚 Redis 去重键漏删隐患） |
+| **熔断冷却到期瞬间的恢复惊群雪崩** | 冷却 TTL 到期后所有并发请求瞬间打回刚恢复的上游，二次打挂 | Redis 分布式三态熔断器（`CLOSED → OPEN → HALF_OPEN`），半开态通过 `SET NX EX` **全局仅放行 1 个探测请求**，探测失败则指数退避冷却（`30s → 60s → 120s → 240s → 300s`）；**6 并发半开测试**实测 **1 探测 / 5 快速切备** |
+| **大模型超长上下文击穿单维 RPM & 热 Key 打满 Redis** | 单条 80K Token 请求绕过 RPM 限流打爆上游配额；每次鉴权均穿透网络查 Redis | **两阶段 RPM（Lua ZSET 滑窗）+ TPM（Lua O(1) 令牌桶）双维限流**——网关入口基于 `Content-Length` 零拷贝预估准入，结算后回补扣减真实 `completion_tokens`；**Caffeine L1（随机抖动 TTL）+ Redis L2 + Redis Pub/Sub 实时失效广播**（禁用 Key 毫秒级全节点清除 L1） |
 | **并发充值“锁先于事务提交释放”** | 方法级 `@Transactional` 包在 Redisson 锁外层，放锁时尚未提交导致重复入账 | 使用 **Redisson `RLock` 严格包裹 `TransactionTemplate`**（先提交 MySQL、再增量更新 Redis、最后释放锁）+ `topup_ref` 唯一约束；通过 **8 线程并发重复充值真实集成测试** |
 | **上游调用中途宕机导致冻结额度泄漏** | 预扣后服务崩溃，冻结余额无人释放 | 每次预扣同步投递 `ReserveTimeoutEvent` 至 RabbitMQ **TTL+DLX 延迟队列（60s）**；超时后由 `ReserveTimeoutConsumer` 幂等执行 `quota_rollback.lua` 自动退还 |
-| **MQ 瞬断丢账单或重试重复入账** | 结算后直接发 MQ 遇抖动丢消息；重复投递导致账本多记 | 引入本地消息表 `billing_outbox` + `@Scheduled` 指数退避补发；消费端采用 **Redis `SET NX` + MySQL `uk_request_id` 双层幂等**、手动 ACK 与死信队列 DLQ |
 | **海量调用账本深分页卡顿** | `ORDER BY occurred_at DESC LIMIT 20 OFFSET 90000` 大量回表丢弃并额外执行 `COUNT(*)` | Flyway V2 建立联合索引 `(tenant_id, id DESC)`，接口改用 **Keyset 游标分页**（`id < cursorId`，`limit+1` 判定 `hasMore`）；MySQL 8.4 **20 万行** `EXPLAIN ANALYZE` 实测 `OFFSET 90K` 从 **95.20 ms（扫 90,020 行）→ 0.050 ms（扫 40 行），提速 1,904x** |
 | **Redis 意外宕机丢 AOF 引发账实偏差** | Redis 热余额与持久账单漂移后难以发现与恢复 | 定时 Checkpoint 将发生变化的 Redis 余额回写 MySQL；提供 `POST /api/billing/wallets/{id}/reconcile?autoRepair=true` 经 OpenFeign 按 `totalTopup - ledgerTotalCost` 核对并锁内一键修平 |
+| **跨微服务异步链路排障盲区** | 跨 HTTP / Feign / RabbitMQ 日志无法关联，缺乏业务黄金指标 | 全链路 **SLF4J MDC**（`requestId`、`tenantId`）贯穿 Gateway → OpenFeign → Billing → RabbitMQ Header → Ledger；四服务全面暴露 **`/actuator/prometheus`** 业务黄金指标（QPS、延迟分桶、Token/消费计数、L1/L2 缓存命中层级、熔断切换与 Outbox 积压） |
 
 ---
 
@@ -108,11 +112,11 @@ QuotaFlow 不止步于简单转发代理，而是针对多租户 AI 计费中 6 
 
 | 验证维度 | 实测基线 |
 | :--- | :--- |
-| **GitHub Actions 真实容器 CI** | **36 项单元测试 + 12 项真实中间件集成测试（`*IT.java`）全绿通过** |
-| **JaCoCo 合并行覆盖率** | 总计 **69.29%**（`billing` **77.84%** · `gateway` **72.18%** · `ledger` **69.62%** · `tenant` **57.42%**） |
+| **GitHub Actions 真实容器 CI** | **39 项单元测试 + 18 项真实中间件集成测试（`*IT.java`，共 57 项）全绿通过** |
+| **JaCoCo 合并行覆盖率** | 总计 **68.75%**（`gateway` **76.67%** · `billing` **74.51%** · `ledger` **70.14%** · `tenant` **56.55%**） |
 | **MySQL 8.4 20 万行深分页对比** | `OFFSET 90,000`：**95.20 ms**（扫 90,020 行）→ Keyset 游标：**0.050 ms**（扫 40 行），实测提速 **1,904x** |
 | **多梯度并发压测（10 / 25 / 40 并发）** | 单机 Docker + Mock 上游最高 **79.78 req/s**（P95 `171 ms`），每轮实扣合计 == Redis 余额差（**0 误差**） |
-| **流式 SSE 与渠道熔断切换** | `stream=true` 自动透传 `stream_options.include_usage=true`（老上游 400 自动降级）；连续失败 3 次触发 30s 冷却自动切备渠道 |
+| **生产级故障注入与并发集成验证** | 全部真实中间件通过：**双并发 `SKIP LOCKED` 3+3 零重叠**、**6 并发半开单探测**、**SSE 断连 `PARTIAL` 部分结算**、**Pub/Sub 毫秒级 L1 驱逐**、**O(1) TPM 令牌桶**、**DLQ 安全回放** |
 
 > *诚实边界说明*：本地压测基于单机 Docker 与内置 Mock 上游验证并发正确性、SQL 执行计划与资金零漂移，不代表跨机房集群极限吞吐或公网真实大模型网络延迟。
 

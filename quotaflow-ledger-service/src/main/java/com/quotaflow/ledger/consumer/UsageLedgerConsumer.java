@@ -10,6 +10,7 @@ import com.quotaflow.ledger.repository.UsageLedgerRepository;
 import com.rabbitmq.client.Channel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.amqp.support.AmqpHeaders;
 import org.springframework.beans.factory.annotation.Value;
@@ -55,6 +56,14 @@ public class UsageLedgerConsumer {
             @Header(AmqpHeaders.DELIVERY_TAG) long deliveryTag
     ) throws IOException {
         try {
+            if (event != null) {
+                if (event.requestId() != null) {
+                    MDC.put(QuotaFlowConstants.MDC_REQUEST_ID, event.requestId());
+                }
+                if (event.tenantId() != null) {
+                    MDC.put(QuotaFlowConstants.MDC_TENANT_ID, String.valueOf(event.tenantId()));
+                }
+            }
             processEvent(event);
             channel.basicAck(deliveryTag, false);
         } catch (DataIntegrityViolationException duplicate) {
@@ -66,6 +75,8 @@ public class UsageLedgerConsumer {
             log.error("Failed to consume UsageSettledEvent requestId={}, routing to DLQ: {}",
                     event == null ? "null" : event.requestId(), ex.getMessage(), ex);
             channel.basicNack(deliveryTag, false, false);
+        } finally {
+            MDC.clear();
         }
     }
 
@@ -97,7 +108,19 @@ public class UsageLedgerConsumer {
         entity.setLatencyMs(event.latencyMs());
         entity.setStatus(event.status());
         entity.setOccurredAt(event.occurredAt() != null ? event.occurredAt() : Instant.now());
-        ledgerRepository.save(entity);
+        try {
+            ledgerRepository.save(entity);
+        } catch (DataIntegrityViolationException dup) {
+            throw dup;
+        } catch (RuntimeException ex) {
+            // Roll back Layer-1 Redis dedup marker so DLQ replay will NOT silently drop a failed write
+            try {
+                redisTemplate.delete(dedupKey);
+            } catch (Exception ignored) {
+                // Best-effort cleanup
+            }
+            throw ex;
+        }
 
         maybeEmitLowBalanceAlert(event);
     }

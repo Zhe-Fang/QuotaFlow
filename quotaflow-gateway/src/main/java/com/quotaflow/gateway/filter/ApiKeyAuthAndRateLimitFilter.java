@@ -4,14 +4,19 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.quotaflow.common.api.ApiResponse;
 import com.quotaflow.common.api.ErrorCode;
 import com.quotaflow.common.constant.QuotaFlowConstants;
+import com.quotaflow.common.dto.ApiKeyVerifyResult;
 import com.quotaflow.gateway.service.GatewayApiKeyVerifier;
 import com.quotaflow.gateway.service.ReactiveRpmRateLimiter;
+import com.quotaflow.gateway.service.ReactiveTpmRateLimiter;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.core.Ordered;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.server.reactive.ServerHttpRequest;
@@ -25,29 +30,46 @@ import java.security.MessageDigest;
 import java.util.UUID;
 
 /**
- * Edge security & traffic filter:
+ * Edge security & dual-dimension traffic filter:
  * 1) Injects X-Request-Id on every request.
  * 2) Protects /api/** management routes with constant-time X-Admin-Token validation.
- * 3) For /v1/** OpenAI proxy routes: validates Bearer API Key, enforces Redis Lua RPM rate limit,
- *    strips any client-spoofed identity headers, and propagates trusted X-Tenant-Id / X-Api-Key-Id downstream.
+ * 3) For /v1/** OpenAI proxy routes: validates Bearer API Key (L1 Caffeine -> L2 Redis -> L3 Tenant),
+ *    enforces dual Redis Lua RPM (sliding window) + TPM (token bucket) rate limiting,
+ *    strips spoofable identity headers, and propagates verified tenant headers downstream.
  */
 @Component
 public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
 
     private final GatewayApiKeyVerifier keyVerifier;
-    private final ReactiveRpmRateLimiter rateLimiter;
+    private final ReactiveRpmRateLimiter rpmRateLimiter;
+    private final ReactiveTpmRateLimiter tpmRateLimiter;
     private final ObjectMapper objectMapper;
+    private final MeterRegistry meterRegistry;
     private final String adminToken;
 
     public ApiKeyAuthAndRateLimitFilter(
             GatewayApiKeyVerifier keyVerifier,
-            ReactiveRpmRateLimiter rateLimiter,
+            ReactiveRpmRateLimiter rpmRateLimiter,
             ObjectMapper objectMapper,
+            String adminToken
+    ) {
+        this(keyVerifier, rpmRateLimiter, null, objectMapper, null, adminToken);
+    }
+
+    @Autowired
+    public ApiKeyAuthAndRateLimitFilter(
+            GatewayApiKeyVerifier keyVerifier,
+            ReactiveRpmRateLimiter rpmRateLimiter,
+            ReactiveTpmRateLimiter tpmRateLimiter,
+            ObjectMapper objectMapper,
+            MeterRegistry meterRegistry,
             @Value("${quotaflow.admin.token:qf_admin_local_2026}") String adminToken
     ) {
         this.keyVerifier = keyVerifier;
-        this.rateLimiter = rateLimiter;
+        this.rpmRateLimiter = rpmRateLimiter;
+        this.tpmRateLimiter = tpmRateLimiter;
         this.objectMapper = objectMapper;
+        this.meterRegistry = meterRegistry;
         this.adminToken = adminToken == null ? "" : adminToken.trim();
     }
 
@@ -98,12 +120,13 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
                         return writeError(exchange, code, code.defaultMessage(), requestId);
                     }
 
-                    return rateLimiter.check(keyInfo.keyId(), keyInfo.rpmLimit(), requestId)
-                            .flatMap(decision -> {
+                    return rpmRateLimiter.check(keyInfo.keyId(), keyInfo.rpmLimit(), requestId)
+                            .flatMap(rpmDecision -> {
                                 exchange.getResponse().getHeaders().set("X-RateLimit-Limit", String.valueOf(keyInfo.rpmLimit()));
-                                exchange.getResponse().getHeaders().set("X-RateLimit-Remaining", String.valueOf(decision.remaining()));
+                                exchange.getResponse().getHeaders().set("X-RateLimit-Remaining", String.valueOf(rpmDecision.remaining()));
 
-                                if (!decision.allowed()) {
+                                if (!rpmDecision.allowed()) {
+                                    recordRateLimitRejected("rpm");
                                     exchange.getResponse().getHeaders().set("Retry-After", "60");
                                     return writeError(
                                             exchange,
@@ -113,23 +136,66 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
                                     );
                                 }
 
-                                // Strip spoofable identity headers before injecting verified tenant metadata
-                                ServerHttpRequest downstreamReq = exchange.getRequest().mutate()
-                                        .headers(headers -> {
-                                            headers.remove(QuotaFlowConstants.HEADER_TENANT_ID);
-                                            headers.remove(QuotaFlowConstants.HEADER_API_KEY_ID);
-                                            headers.remove(QuotaFlowConstants.HEADER_RPM_LIMIT);
-                                            headers.remove(QuotaFlowConstants.HEADER_ALERT_THRESHOLD);
-                                            headers.set(QuotaFlowConstants.HEADER_REQUEST_ID, requestId);
-                                            headers.set(QuotaFlowConstants.HEADER_TENANT_ID, String.valueOf(keyInfo.tenantId()));
-                                            headers.set(QuotaFlowConstants.HEADER_API_KEY_ID, String.valueOf(keyInfo.keyId()));
-                                            headers.set(QuotaFlowConstants.HEADER_RPM_LIMIT, String.valueOf(keyInfo.rpmLimit()));
-                                            headers.set(QuotaFlowConstants.HEADER_ALERT_THRESHOLD, String.valueOf(keyInfo.alertThresholdMicroUsd()));
-                                        })
-                                        .build();
-                                return chain.filter(exchange.mutate().request(downstreamReq).build());
+                                boolean enforceTpm = tpmRateLimiter != null
+                                        && keyInfo.tpmLimit() > 0
+                                        && HttpMethod.POST.equals(exchange.getRequest().getMethod())
+                                        && path.startsWith("/v1/chat/completions");
+
+                                if (!enforceTpm) {
+                                    return forwardVerified(exchange, chain, keyInfo, requestId);
+                                }
+
+                                int estimatedTokens = tpmRateLimiter.estimatePromptTokens(exchange.getRequest());
+                                return tpmRateLimiter.check(keyInfo.keyId(), keyInfo.tpmLimit(), estimatedTokens)
+                                        .flatMap(tpmDecision -> {
+                                            exchange.getResponse().getHeaders().set("X-RateLimit-Limit-Tokens", String.valueOf(keyInfo.tpmLimit()));
+                                            exchange.getResponse().getHeaders().set("X-RateLimit-Remaining-Tokens", String.valueOf(tpmDecision.remaining()));
+
+                                            if (!tpmDecision.allowed()) {
+                                                recordRateLimitRejected("tpm");
+                                                exchange.getResponse().getHeaders().set("Retry-After", "10");
+                                                return writeError(
+                                                        exchange,
+                                                        ErrorCode.RATE_LIMIT_EXCEEDED,
+                                                        "API key exceeded TPM limit (" + keyInfo.tpmLimit() + " tokens/min, estimated=" + estimatedTokens + ")",
+                                                        requestId
+                                                );
+                                            }
+                                            return forwardVerified(exchange, chain, keyInfo, requestId);
+                                        });
                             });
                 });
+    }
+
+    private Mono<Void> forwardVerified(
+            ServerWebExchange exchange,
+            GatewayFilterChain chain,
+            ApiKeyVerifyResult keyInfo,
+            String requestId
+    ) {
+        // Strip spoofable identity headers before injecting verified tenant metadata
+        ServerHttpRequest downstreamReq = exchange.getRequest().mutate()
+                .headers(headers -> {
+                    headers.remove(QuotaFlowConstants.HEADER_TENANT_ID);
+                    headers.remove(QuotaFlowConstants.HEADER_API_KEY_ID);
+                    headers.remove(QuotaFlowConstants.HEADER_RPM_LIMIT);
+                    headers.remove(QuotaFlowConstants.HEADER_TPM_LIMIT);
+                    headers.remove(QuotaFlowConstants.HEADER_ALERT_THRESHOLD);
+                    headers.set(QuotaFlowConstants.HEADER_REQUEST_ID, requestId);
+                    headers.set(QuotaFlowConstants.HEADER_TENANT_ID, String.valueOf(keyInfo.tenantId()));
+                    headers.set(QuotaFlowConstants.HEADER_API_KEY_ID, String.valueOf(keyInfo.keyId()));
+                    headers.set(QuotaFlowConstants.HEADER_RPM_LIMIT, String.valueOf(keyInfo.rpmLimit()));
+                    headers.set(QuotaFlowConstants.HEADER_TPM_LIMIT, String.valueOf(keyInfo.tpmLimit()));
+                    headers.set(QuotaFlowConstants.HEADER_ALERT_THRESHOLD, String.valueOf(keyInfo.alertThresholdMicroUsd()));
+                })
+                .build();
+        return chain.filter(exchange.mutate().request(downstreamReq).build());
+    }
+
+    private void recordRateLimitRejected(String dimension) {
+        if (meterRegistry != null) {
+            meterRegistry.counter("quotaflow_gateway_ratelimit_rejected_total", "dimension", dimension).increment();
+        }
     }
 
     private boolean isValidAdminToken(String supplied) {

@@ -176,6 +176,55 @@ class ChatCompletionProxyServiceTest {
     }
 
     @Test
+    void settlesPartialTokensWhenClientDisconnectsMidStreamWithoutRollback() {
+        ChatCompletionRequest req = new ChatCompletionRequest(
+                "gpt-4o-mini",
+                List.of(new ChatCompletionRequest.Message("user", "Long streaming response interrupted by client")),
+                128,
+                0.2,
+                true,
+                "datapilot"
+        );
+        when(quotaEngine.tryAcquireIdempotencyKey(1L, "sse-abort", "req-sse-abort")).thenReturn(true);
+        when(tenantServiceClient.getModelRoute("gpt-4o-mini")).thenReturn(defaultRoute);
+        when(quotaEngine.reserve(eq(1L), eq("req-sse-abort"), anyLong()))
+                .thenReturn(new RedisQuotaEngine.ReserveResult(1, 9_900_000L));
+        when(quotaEngine.settle(eq(1L), eq("req-sse-abort"), anyLong()))
+                .thenReturn(new RedisQuotaEngine.SettleResult(true, 9_999_980L));
+
+        ChatCompletionProxyService.PreparedReservation prep =
+                proxyService.prepareReservation(1L, 1L, 2_000_000L, "req-sse-abort", "sse-abort", req);
+
+        // Simulate client closing the HTTP connection after receiving 2 SSE chunks
+        java.io.OutputStream abortingStream = new java.io.OutputStream() {
+            int writes = 0;
+
+            @Override
+            public void write(int b) {}
+
+            @Override
+            public void write(byte[] b, int off, int len) throws java.io.IOException {
+                writes++;
+                if (writes > 2) {
+                    throw new java.io.IOException("Broken pipe (simulated ClientAbortException)");
+                }
+            }
+        };
+
+        ChatCompletionProxyService.StreamSettlementOutcome outcome =
+                proxyService.executeStreamingCompletion(prep, req, abortingStream);
+
+        org.junit.jupiter.api.Assertions.assertTrue(outcome.clientDisconnected());
+        org.junit.jupiter.api.Assertions.assertTrue(outcome.actualCostMicroUsd() > 0L);
+        verify(quotaEngine, never()).rollback(any(), any());
+        org.mockito.ArgumentCaptor<UsageSettledEvent> eventCaptor =
+                org.mockito.ArgumentCaptor.forClass(UsageSettledEvent.class);
+        verify(outboxRelayService).enqueueAndPublish(eventCaptor.capture());
+        assertEquals("PARTIAL", eventCaptor.getValue().status());
+        org.junit.jupiter.api.Assertions.assertTrue(eventCaptor.getValue().completionTokens() > 0);
+    }
+
+    @Test
     void rejectsRequestWith402WhenQuotaInsufficient() {
         ChatCompletionRequest req = new ChatCompletionRequest(
                 "gpt-4o-mini",

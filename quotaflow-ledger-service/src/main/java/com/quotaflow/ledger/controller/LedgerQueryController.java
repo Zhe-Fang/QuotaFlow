@@ -6,15 +6,20 @@ import com.quotaflow.ledger.entity.AlertRecordEntity;
 import com.quotaflow.ledger.entity.UsageLedgerEntity;
 import com.quotaflow.ledger.repository.AlertRecordRepository;
 import com.quotaflow.ledger.repository.UsageLedgerRepository;
+import org.springframework.amqp.core.AmqpAdmin;
+import org.springframework.amqp.core.Message;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Properties;
 
 @RestController
 @RequestMapping("/api/ledger")
@@ -22,13 +27,27 @@ public class LedgerQueryController {
 
     private final UsageLedgerRepository ledgerRepository;
     private final AlertRecordRepository alertRepository;
+    private final RabbitTemplate rabbitTemplate;
+    private final AmqpAdmin amqpAdmin;
 
     public LedgerQueryController(
             UsageLedgerRepository ledgerRepository,
             AlertRecordRepository alertRepository
     ) {
+        this(ledgerRepository, alertRepository, null, null);
+    }
+
+    @Autowired
+    public LedgerQueryController(
+            UsageLedgerRepository ledgerRepository,
+            AlertRecordRepository alertRepository,
+            RabbitTemplate rabbitTemplate,
+            AmqpAdmin amqpAdmin
+    ) {
         this.ledgerRepository = ledgerRepository;
         this.alertRepository = alertRepository;
+        this.rabbitTemplate = rabbitTemplate;
+        this.amqpAdmin = amqpAdmin;
     }
 
     @GetMapping("/usage")
@@ -118,6 +137,58 @@ public class LedgerQueryController {
                 .toList();
         return ApiResponse.ok(new UsageBreakdown(byModel, byChannel), requestId);
     }
+
+    @GetMapping("/dlq/stats")
+    public ApiResponse<DlqStats> dlqStats(
+            @RequestHeader(value = QuotaFlowConstants.HEADER_REQUEST_ID, required = false) String requestId
+    ) {
+        long count = getDlqMessageCount();
+        return ApiResponse.ok(new DlqStats(QuotaFlowConstants.MQ_USAGE_DLQ, count), requestId);
+    }
+
+    /**
+     * Safely replays dead-lettered usage events back into the primary events exchange.
+     */
+    @PostMapping("/dlq/replay")
+    public ApiResponse<DlqReplayResult> replayDlq(
+            @RequestParam(defaultValue = "20") int maxMessages,
+            @RequestHeader(value = QuotaFlowConstants.HEADER_REQUEST_ID, required = false) String requestId
+    ) {
+        if (rabbitTemplate == null) {
+            return ApiResponse.ok(new DlqReplayResult(0, 0), requestId);
+        }
+        int safeMax = Math.max(1, Math.min(maxMessages, 100));
+        int replayed = 0;
+        for (int i = 0; i < safeMax; i++) {
+            Message msg = rabbitTemplate.receive(QuotaFlowConstants.MQ_USAGE_DLQ, 200);
+            if (msg == null) {
+                break;
+            }
+            rabbitTemplate.send(
+                    QuotaFlowConstants.MQ_EVENTS_EXCHANGE,
+                    QuotaFlowConstants.MQ_USAGE_SETTLED_ROUTING_KEY,
+                    msg
+            );
+            replayed++;
+        }
+        return ApiResponse.ok(new DlqReplayResult(replayed, getDlqMessageCount()), requestId);
+    }
+
+    private long getDlqMessageCount() {
+        if (amqpAdmin == null) {
+            return 0L;
+        }
+        Properties props = amqpAdmin.getQueueProperties(QuotaFlowConstants.MQ_USAGE_DLQ);
+        if (props == null) {
+            return 0L;
+        }
+        Object count = props.get("QUEUE_MESSAGE_COUNT");
+        return count instanceof Number n ? n.longValue() : 0L;
+    }
+
+    public record DlqStats(String queueName, long deadLetterCount) {}
+
+    public record DlqReplayResult(int replayed, long remaining) {}
 
     public record UsageSummary(
             long totalRequests,

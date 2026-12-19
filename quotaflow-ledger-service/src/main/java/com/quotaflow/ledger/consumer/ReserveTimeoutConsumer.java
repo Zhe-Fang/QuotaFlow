@@ -8,6 +8,7 @@ import com.quotaflow.ledger.repository.AlertRecordRepository;
 import com.rabbitmq.client.Channel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.amqp.support.AmqpHeaders;
 import org.springframework.core.io.ClassPathResource;
@@ -51,6 +52,8 @@ public class ReserveTimeoutConsumer {
     ) throws IOException {
         try {
             if (event != null && event.tenantId() != null && event.requestId() != null) {
+                MDC.put(QuotaFlowConstants.MDC_REQUEST_ID, event.requestId());
+                MDC.put(QuotaFlowConstants.MDC_TENANT_ID, String.valueOf(event.tenantId()));
                 String balanceKey = QuotaFlowConstants.REDIS_BALANCE_PREFIX + event.tenantId();
                 String reserveKey = QuotaFlowConstants.REDIS_RESERVE_PREFIX + event.requestId();
                 List<?> result = redisTemplate.execute(rollbackScript, List.of(balanceKey, reserveKey));
@@ -77,6 +80,8 @@ public class ReserveTimeoutConsumer {
             log.error("Error handling ReserveTimeoutEvent requestId={}: {}",
                     event == null ? "null" : event.requestId(), ex.getMessage(), ex);
             channel.basicNack(deliveryTag, false, false);
+        } finally {
+            MDC.clear();
         }
     }
 }

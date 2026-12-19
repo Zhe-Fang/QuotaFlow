@@ -202,6 +202,7 @@ export function formatChannelName(name?: string): string {
 export function formatStatusLabel(status?: string): string {
   if (!status) return '-';
   if (status === 'SUCCEEDED') return '成功';
+  if (status === 'PARTIAL') return '中途断连·按实结算';
   if (status === 'FAILED') return '失败';
   return status;
 }

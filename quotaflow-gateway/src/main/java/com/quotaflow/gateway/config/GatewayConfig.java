@@ -1,9 +1,16 @@
 package com.quotaflow.gateway.config;
 
+import com.quotaflow.common.constant.QuotaFlowConstants;
+import com.quotaflow.gateway.service.GatewayApiKeyVerifier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.cloud.client.loadbalancer.LoadBalanced;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.connection.ReactiveRedisConnectionFactory;
+import org.springframework.data.redis.listener.ChannelTopic;
+import org.springframework.data.redis.listener.ReactiveRedisMessageListenerContainer;
 import org.springframework.http.MediaType;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.server.RouterFunction;
@@ -14,6 +21,8 @@ import static org.springframework.web.reactive.function.server.RequestPredicates
 
 @Configuration
 public class GatewayConfig {
+
+    private static final Logger log = LoggerFactory.getLogger(GatewayConfig.class);
 
     @Bean
     @LoadBalanced
@@ -28,5 +37,22 @@ public class GatewayConfig {
                 GET("/"),
                 request -> ServerResponse.ok().contentType(MediaType.TEXT_HTML).bodyValue(indexHtml)
         );
+    }
+
+    /**
+     * Subscribes every Gateway instance to Redis Pub/Sub key-invalidation broadcasts so revoking
+     * an API key evicts all local Caffeine L1 caches within milliseconds.
+     */
+    @Bean(destroyMethod = "destroy")
+    public ReactiveRedisMessageListenerContainer apiKeyInvalidationListener(
+            ReactiveRedisConnectionFactory connectionFactory,
+            GatewayApiKeyVerifier keyVerifier
+    ) {
+        ReactiveRedisMessageListenerContainer container = new ReactiveRedisMessageListenerContainer(connectionFactory);
+        container.receive(ChannelTopic.of(QuotaFlowConstants.REDIS_API_KEY_INVALIDATE_CHANNEL))
+                .doOnNext(msg -> keyVerifier.evictLocal(msg.getMessage()))
+                .doOnError(err -> log.warn("Redis Pub/Sub invalidation listener error: {}", err.getMessage()))
+                .subscribe();
+        return container;
     }
 }

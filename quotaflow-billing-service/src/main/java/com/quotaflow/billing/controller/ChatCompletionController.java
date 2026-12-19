@@ -33,6 +33,7 @@ public class ChatCompletionController {
     public ResponseEntity<ChatCompletionResponse> chatCompletions(
             @RequestHeader(value = QuotaFlowConstants.HEADER_TENANT_ID, required = false) Long tenantId,
             @RequestHeader(value = QuotaFlowConstants.HEADER_API_KEY_ID, required = false) Long apiKeyId,
+            @RequestHeader(value = QuotaFlowConstants.HEADER_TPM_LIMIT, required = false, defaultValue = "60000") int tpmLimit,
             @RequestHeader(value = QuotaFlowConstants.HEADER_ALERT_THRESHOLD, required = false, defaultValue = "1000000") long alertThresholdMicroUsd,
             @RequestHeader(value = QuotaFlowConstants.HEADER_REQUEST_ID, required = false) String requestId,
             @RequestHeader(value = QuotaFlowConstants.HEADER_IDEMPOTENCY_KEY, required = false) String idempotencyKey,
@@ -46,21 +47,25 @@ public class ChatCompletionController {
 
         if (Boolean.TRUE.equals(request.stream())) {
             ChatCompletionProxyService.PreparedReservation prep = proxyService.prepareReservation(
-                    tenantId, apiKeyId, alertThresholdMicroUsd, requestId, idempotencyKey, request
+                    tenantId, apiKeyId, tpmLimit, alertThresholdMicroUsd, requestId, idempotencyKey, request
             );
             httpResponse.setStatus(HttpServletResponse.SC_OK);
             httpResponse.setContentType("text/event-stream;charset=UTF-8");
             httpResponse.setHeader("Cache-Control", "no-cache");
             httpResponse.setHeader("X-Accel-Buffering", "no");
             httpResponse.setHeader(QuotaFlowConstants.HEADER_REQUEST_ID, prep.requestId());
-            proxyService.executeStreamingCompletion(prep, request, httpResponse.getOutputStream());
-            httpResponse.flushBuffer();
+            ChatCompletionProxyService.StreamSettlementOutcome outcome =
+                    proxyService.executeStreamingCompletion(prep, request, httpResponse.getOutputStream());
+            if (!outcome.clientDisconnected()) {
+                httpResponse.flushBuffer();
+            }
             return null;
         }
 
         ChatCompletionProxyService.ProxyExecutionResult result = proxyService.executeChatCompletion(
                 tenantId,
                 apiKeyId,
+                tpmLimit,
                 alertThresholdMicroUsd,
                 requestId,
                 idempotencyKey,

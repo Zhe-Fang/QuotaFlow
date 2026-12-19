@@ -39,7 +39,9 @@ export function TraceDrawer({ record, tenants, onClose }: TraceDrawerProps) {
             <div className="kv-row">
               <span className="kv-key">状态</span>
               <span className="status-cell">
-                <span className={`dot ${record.status === 'SUCCEEDED' ? 'ok' : 'err'}`} />
+                <span
+                  className={`dot ${record.status === 'SUCCEEDED' ? 'ok' : record.status === 'PARTIAL' ? 'warn' : 'err'}`}
+                />
                 <span>{formatStatusLabel(record.status)}</span>
               </span>
             </div>

@@ -7,44 +7,68 @@ import com.quotaflow.common.constant.QuotaFlowConstants;
 import com.quotaflow.common.event.UsageSettledEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.util.List;
 
 /**
- * Transactional Outbox relay for UsageSettledEvent.
- * Persists every settled billing event into MySQL billing_outbox before publishing to RabbitMQ,
- * and periodically retries any PENDING entries with exponential backoff so no billing event is ever lost.
+ * Multi-instance safe Transactional Outbox relay for UsageSettledEvent.
+ * Uses a 2-phase Claim-then-Publish architecture:
+ * 1) Short DB transaction executes MySQL 8+ SELECT ... FOR UPDATE SKIP LOCKED to claim due PENDING rows
+ *    (or expired PROCESSING leases from crashed pods) and stamps a 30s lease without blocking sibling pods.
+ * 2) Releases DB locks before publishing to RabbitMQ over the network, avoiding DB connection-pool starvation.
  */
 @Service
 public class BillingOutboxRelayService {
 
     private static final Logger log = LoggerFactory.getLogger(BillingOutboxRelayService.class);
     private static final int MAX_RETRIES = 10;
+    private static final int CLAIM_BATCH_SIZE = 50;
 
     private final BillingOutboxRepository outboxRepository;
     private final BillingEventPublisher eventPublisher;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate transactionTemplate;
+    private final long processingLeaseSeconds;
 
     public BillingOutboxRelayService(
             BillingOutboxRepository outboxRepository,
             BillingEventPublisher eventPublisher,
             ObjectMapper objectMapper
     ) {
+        this(outboxRepository, eventPublisher, objectMapper, null, 30L);
+    }
+
+    @Autowired
+    public BillingOutboxRelayService(
+            BillingOutboxRepository outboxRepository,
+            BillingEventPublisher eventPublisher,
+            ObjectMapper objectMapper,
+            TransactionTemplate transactionTemplate,
+            @Value("${quotaflow.outbox.processing-lease-seconds:30}") long processingLeaseSeconds
+    ) {
         this.outboxRepository = outboxRepository;
         this.eventPublisher = eventPublisher;
         this.objectMapper = objectMapper;
+        this.transactionTemplate = transactionTemplate;
+        this.processingLeaseSeconds = Math.max(5L, processingLeaseSeconds);
     }
 
     public void enqueueAndPublish(UsageSettledEvent event) {
+        Instant now = Instant.now();
         BillingOutboxEntity row = new BillingOutboxEntity();
         row.setRequestId(event.requestId());
         row.setExchangeName(QuotaFlowConstants.MQ_EVENTS_EXCHANGE);
         row.setRoutingKey(QuotaFlowConstants.MQ_USAGE_SETTLED_ROUTING_KEY);
-        row.setStatus("PENDING");
-        row.setNextRetryAt(Instant.now());
+        // Save with PROCESSING + lease so background relay won't race the request thread;
+        // if this pod crashes mid-publish, another pod reclaims the row once the lease expires.
+        row.setStatus("PROCESSING");
+        row.setNextRetryAt(now.plusSeconds(processingLeaseSeconds));
         try {
             row.setPayloadJson(objectMapper.writeValueAsString(event));
             row = outboxRepository.save(row);
@@ -60,9 +84,8 @@ public class BillingOutboxRelayService {
 
     @Scheduled(fixedDelayString = "${quotaflow.outbox.relay-interval-ms:5000}")
     public void relayPendingEvents() {
-        List<BillingOutboxEntity> dueRows = outboxRepository
-                .findTop50ByStatusAndNextRetryAtLessThanEqualOrderByIdAsc("PENDING", Instant.now());
-        for (BillingOutboxEntity row : dueRows) {
+        List<BillingOutboxEntity> claimed = claimDueBatch(CLAIM_BATCH_SIZE);
+        for (BillingOutboxEntity row : claimed) {
             try {
                 UsageSettledEvent event = objectMapper.readValue(row.getPayloadJson(), UsageSettledEvent.class);
                 tryPublishRow(row, event);
@@ -72,9 +95,42 @@ public class BillingOutboxRelayService {
         }
     }
 
+    /**
+     * Atomically claims a disjoint batch of due outbox rows across concurrent pods via FOR UPDATE SKIP LOCKED.
+     * Commits the lease immediately so no DB locks are held during RabbitMQ network I/O.
+     */
+    public List<BillingOutboxEntity> claimDueBatch(int limit) {
+        Instant now = Instant.now();
+        if (transactionTemplate == null) {
+            return outboxRepository.findTop50ByStatusAndNextRetryAtLessThanEqualOrderByIdAsc("PENDING", now);
+        }
+        List<BillingOutboxEntity> claimed = transactionTemplate.execute(status -> {
+            List<BillingOutboxEntity> locked = new java.util.ArrayList<>(
+                    outboxRepository.lockDueByStatusForUpdateSkipLocked("PENDING", now, limit)
+            );
+            int remaining = limit - locked.size();
+            if (remaining > 0) {
+                // Reclaim expired PROCESSING leases left behind if a sibling pod crashed mid-publish
+                locked.addAll(outboxRepository.lockDueByStatusForUpdateSkipLocked("PROCESSING", now, remaining));
+            }
+            if (locked.isEmpty()) {
+                return List.of();
+            }
+            Instant leaseUntil = now.plusSeconds(processingLeaseSeconds);
+            for (BillingOutboxEntity row : locked) {
+                row.setStatus("PROCESSING");
+                row.setNextRetryAt(leaseUntil);
+                row.setUpdatedAt(now);
+            }
+            return outboxRepository.saveAll(locked);
+        });
+        return claimed != null ? claimed : List.of();
+    }
+
     public OutboxStats getStats() {
         return new OutboxStats(
                 outboxRepository.countByStatus("PENDING"),
+                outboxRepository.countByStatus("PROCESSING"),
                 outboxRepository.countByStatus("SENT"),
                 outboxRepository.countByStatus("FAILED")
         );
@@ -104,6 +160,7 @@ public class BillingOutboxRelayService {
             log.error("Outbox row requestId={} exhausted {} retries and marked FAILED: {}",
                     row.getRequestId(), MAX_RETRIES, truncated);
         } else {
+            row.setStatus("PENDING");
             long backoffSec = Math.min(300L, 5L * (1L << Math.min(6, nextRetry - 1)));
             row.setNextRetryAt(Instant.now().plusSeconds(backoffSec));
             log.warn("Outbox publish failed for requestId={} (retry {}/{} in {}s): {}",
@@ -112,5 +169,5 @@ public class BillingOutboxRelayService {
         outboxRepository.save(row);
     }
 
-    public record OutboxStats(long pending, long sent, long failed) {}
+    public record OutboxStats(long pending, long processing, long sent, long failed) {}
 }

@@ -32,6 +32,9 @@ public class ApiKeyEntity {
     @Column(name = "rpm_limit", nullable = false)
     private int rpmLimit = 60;
 
+    @Column(name = "tpm_limit", nullable = false)
+    private int tpmLimit = 60_000;
+
     @Column(nullable = false, length = 16)
     private String status = "ACTIVE";
 
@@ -50,6 +53,8 @@ public class ApiKeyEntity {
     public void setKeyHash(String keyHash) { this.keyHash = keyHash; }
     public int getRpmLimit() { return rpmLimit; }
     public void setRpmLimit(int rpmLimit) { this.rpmLimit = rpmLimit; }
+    public int getTpmLimit() { return tpmLimit; }
+    public void setTpmLimit(int tpmLimit) { this.tpmLimit = tpmLimit; }
     public String getStatus() { return status; }
     public void setStatus(String status) { this.status = status; }
     public Instant getCreatedAt() { return createdAt; }

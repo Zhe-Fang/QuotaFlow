@@ -46,8 +46,10 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,gateway
+        include: health,info,metrics,prometheus,gateway
 
 logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [${spring.application.name}] [req=%X{requestId:-}] [tenant=%X{tenantId:-}] [%thread] %logger{36} - %msg%n"
   level:
     com.quotaflow: INFO

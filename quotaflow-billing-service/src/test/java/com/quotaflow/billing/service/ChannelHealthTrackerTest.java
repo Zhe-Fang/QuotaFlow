@@ -48,6 +48,32 @@ class ChannelHealthTrackerTest {
     }
 
     @Test
+    void halfOpenAllowsOnlySingleDistributedProbeAndBacksOffOnFailure() {
+        String coolKey = ChannelHealthTracker.cooldownKey(2L);
+        String halfOpenKey = ChannelHealthTracker.halfOpenKey(2L);
+        String probeKey = ChannelHealthTracker.probeKey(2L);
+        String openCountKey = ChannelHealthTracker.openCountKey(2L);
+
+        when(redisTemplate.hasKey(coolKey)).thenReturn(false);
+        when(redisTemplate.hasKey(halfOpenKey)).thenReturn(true);
+        when(redisTemplate.opsForValue()).thenReturn(valueOps);
+        when(valueOps.setIfAbsent(probeKey, "req-probe-1", Duration.ofSeconds(15))).thenReturn(true);
+        when(valueOps.setIfAbsent(probeKey, "req-probe-2", Duration.ofSeconds(15))).thenReturn(false);
+
+        org.junit.jupiter.api.Assertions.assertEquals(
+                ChannelHealthTracker.CircuitState.HALF_OPEN, tracker.getState(2L));
+        org.junit.jupiter.api.Assertions.assertEquals(
+                ChannelHealthTracker.RoutePermit.ALLOW_HALF_OPEN_PROBE, tracker.tryAcquirePermit(2L, "req-probe-1"));
+        org.junit.jupiter.api.Assertions.assertEquals(
+                ChannelHealthTracker.RoutePermit.REJECT_PROBE_IN_FLIGHT, tracker.tryAcquirePermit(2L, "req-probe-2"));
+
+        // Probe fails on 2nd consecutive open -> cooldown doubles to 60s
+        when(valueOps.increment(openCountKey)).thenReturn(2L);
+        tracker.recordFailure(2L, "mock-primary");
+        verify(valueOps).set(coolKey, "1", Duration.ofSeconds(60));
+    }
+
+    @Test
     void reportsCooldownStatusAndClearsOnSuccess() {
         String coolKey = ChannelHealthTracker.cooldownKey(1L);
         when(redisTemplate.hasKey(coolKey)).thenReturn(true, false);

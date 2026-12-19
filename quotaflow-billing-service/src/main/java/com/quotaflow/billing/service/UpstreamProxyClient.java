@@ -31,10 +31,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Executors;
 
 /**
  * Forwards OpenAI-compatible chat completion requests (both non-streaming JSON and SSE stream=true)
- * across prioritized upstream channels with Redis circuit-breaker cooldown and automatic failover.
+ * across prioritized upstream channels with Redis 3-state circuit breaker and automatic failover.
+ * Uses a shared virtual-thread-backed HttpClient pool to prevent socket/thread leaks under long SSE streams.
  */
 @Component
 public class UpstreamProxyClient {
@@ -43,6 +45,7 @@ public class UpstreamProxyClient {
 
     private final ChannelHealthTracker healthTracker;
     private final ObjectMapper objectMapper;
+    private final HttpClient sharedHttpClient;
 
     public UpstreamProxyClient() {
         this(null, new ObjectMapper());
@@ -52,6 +55,10 @@ public class UpstreamProxyClient {
     public UpstreamProxyClient(ChannelHealthTracker healthTracker, ObjectMapper objectMapper) {
         this.healthTracker = healthTracker;
         this.objectMapper = objectMapper;
+        this.sharedHttpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(10))
+                .executor(Executors.newVirtualThreadPerTaskExecutor())
+                .build();
     }
 
     public UpstreamCallResult invokeWithFailover(
@@ -59,7 +66,7 @@ public class UpstreamProxyClient {
             ChatCompletionRequest request,
             String requestId
     ) {
-        List<UpstreamChannelInfo> candidates = selectCandidateChannels(channels);
+        List<UpstreamChannelInfo> candidates = selectCandidateChannels(channels, requestId);
         Exception lastError = null;
         for (UpstreamChannelInfo channel : candidates) {
             try {
@@ -91,7 +98,7 @@ public class UpstreamProxyClient {
             String requestId,
             OutputStream outputStream
     ) {
-        List<UpstreamChannelInfo> candidates = selectCandidateChannels(channels);
+        List<UpstreamChannelInfo> candidates = selectCandidateChannels(channels, requestId);
         Exception lastError = null;
         for (UpstreamChannelInfo channel : candidates) {
             try {
@@ -102,6 +109,12 @@ public class UpstreamProxyClient {
                     healthTracker.recordSuccess(channel.channelId());
                 }
                 return result;
+            } catch (ClientDisconnectDuringStreamException disconnect) {
+                // Client closed SSE socket mid-stream: upstream is healthy! Do NOT penalize circuit breaker or failover.
+                if (healthTracker != null) {
+                    healthTracker.recordSuccess(channel.channelId());
+                }
+                throw disconnect;
             } catch (Exception ex) {
                 lastError = ex;
                 if (healthTracker != null) {
@@ -115,7 +128,7 @@ public class UpstreamProxyClient {
         throw new QuotaFlowException(ErrorCode.UPSTREAM_UNAVAILABLE, "All upstream channels failed: " + detail);
     }
 
-    private List<UpstreamChannelInfo> selectCandidateChannels(List<UpstreamChannelInfo> channels) {
+    private List<UpstreamChannelInfo> selectCandidateChannels(List<UpstreamChannelInfo> channels, String requestId) {
         if (channels == null || channels.isEmpty()) {
             throw new QuotaFlowException(ErrorCode.UPSTREAM_UNAVAILABLE, "No enabled upstream channels configured");
         }
@@ -126,17 +139,20 @@ public class UpstreamProxyClient {
         if (healthTracker == null) {
             return enabled;
         }
-        List<UpstreamChannelInfo> healthy = new ArrayList<>();
-        List<UpstreamChannelInfo> cooling = new ArrayList<>();
+        List<UpstreamChannelInfo> permitted = new ArrayList<>();
+        List<UpstreamChannelInfo> rejected = new ArrayList<>();
         for (UpstreamChannelInfo ch : enabled) {
-            if (healthTracker.isInCooldown(ch.channelId())) {
-                cooling.add(ch);
+            ChannelHealthTracker.RoutePermit permit = healthTracker.tryAcquirePermit(ch.channelId(), requestId);
+            if (permit == ChannelHealthTracker.RoutePermit.ALLOW_CLOSED
+                    || permit == ChannelHealthTracker.RoutePermit.ALLOW_HALF_OPEN_PROBE) {
+                permitted.add(ch);
             } else {
-                healthy.add(ch);
+                rejected.add(ch);
             }
         }
-        // Try healthy channels first; if all are cooling, allow half-open probing so traffic never permanently deadlocks
-        return healthy.isEmpty() ? cooling : healthy;
+        // Prefer permitted channels (CLOSED or single HALF_OPEN probe).
+        // If every channel is OPEN/probing simultaneously, allow last-resort fallback to prevent permanent deadlock.
+        return permitted.isEmpty() ? rejected : permitted;
     }
 
     private ChatCompletionResponse callSingleChannel(
@@ -199,12 +215,17 @@ public class UpstreamProxyClient {
                 "(requestId=" + requestId + ")."
         );
 
+        int promptTokens = request.estimatePromptTokens();
+        int streamedChars = 0;
+        int chunksDelivered = 0;
+
         for (int i = 0; i < chunks.size(); i++) {
+            String piece = chunks.get(i);
             Map<String, Object> delta = new LinkedHashMap<>();
             if (i == 0) {
                 delta.put("role", "assistant");
             }
-            delta.put("content", chunks.get(i));
+            delta.put("content", piece);
             Map<String, Object> frame = Map.of(
                     "id", completionId,
                     "object", "chat.completion.chunk",
@@ -212,11 +233,20 @@ public class UpstreamProxyClient {
                     "model", request.model(),
                     "choices", List.of(Map.of("index", 0, "delta", delta, "finish_reason", ""))
             );
-            writeSseLine(outputStream, "data: " + objectMapper.writeValueAsString(frame) + "\n\n");
+            String sseLine = "data: " + objectMapper.writeValueAsString(frame) + "\n\n";
+            try {
+                writeSseLine(outputStream, sseLine);
+                chunksDelivered++;
+                streamedChars += piece.length();
+            } catch (IOException clientIoEx) {
+                int partialCompletion = chunksDelivered == 0 ? 0 : Math.max(1, (streamedChars + 2) / 3);
+                throw new ClientDisconnectDuringStreamException(
+                        channel.name(), promptTokens, partialCompletion, streamedChars, chunksDelivered, clientIoEx
+                );
+            }
         }
 
-        int promptTokens = request.estimatePromptTokens();
-        int completionTokens = Math.max(14, chunks.stream().mapToInt(String::length).sum() / 3 + 10);
+        int completionTokens = Math.max(14, streamedChars / 3 + 10);
         int totalTokens = promptTokens + completionTokens;
 
         Map<String, Object> finalFrame = Map.of(
@@ -231,8 +261,14 @@ public class UpstreamProxyClient {
                         "total_tokens", totalTokens
                 )
         );
-        writeSseLine(outputStream, "data: " + objectMapper.writeValueAsString(finalFrame) + "\n\n");
-        writeSseLine(outputStream, "data: [DONE]\n\n");
+        try {
+            writeSseLine(outputStream, "data: " + objectMapper.writeValueAsString(finalFrame) + "\n\n");
+            writeSseLine(outputStream, "data: [DONE]\n\n");
+        } catch (IOException clientIoEx) {
+            throw new ClientDisconnectDuringStreamException(
+                    channel.name(), promptTokens, completionTokens, streamedChars, chunksDelivered, clientIoEx
+            );
+        }
         return new StreamCallResult(channel.name(), promptTokens, completionTokens, totalTokens);
     }
 
@@ -259,14 +295,11 @@ public class UpstreamProxyClient {
         if (request.responseFormat() != null) payload.put("response_format", request.responseFormat());
         if (request.thinking() != null) payload.put("thinking", request.thinking());
 
-        HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofMillis(timeoutMs))
-                .build();
-        HttpResponse<java.io.InputStream> resp = sendStreamRequest(client, endpoint, channel, payload, timeoutMs);
+        HttpResponse<java.io.InputStream> resp = sendStreamRequest(sharedHttpClient, endpoint, channel, payload, timeoutMs);
         if (resp.statusCode() == 400) {
             // Some legacy OpenAI-compatible gateways reject stream_options; retry gracefully without it
             payload.remove("stream_options");
-            resp = sendStreamRequest(client, endpoint, channel, payload, timeoutMs);
+            resp = sendStreamRequest(sharedHttpClient, endpoint, channel, payload, timeoutMs);
         }
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
             throw new IllegalStateException("Upstream SSE returned HTTP " + resp.statusCode());
@@ -275,12 +308,23 @@ public class UpstreamProxyClient {
         int promptTokens = request.estimatePromptTokens();
         int completionTokens = 0;
         int streamedChars = 0;
+        int chunksDelivered = 0;
 
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(resp.body(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                writeSseLine(outputStream, line + "\n");
+                try {
+                    writeSseLine(outputStream, line + "\n");
+                } catch (IOException clientIoEx) {
+                    int partialCompletion = completionTokens > 0
+                            ? completionTokens
+                            : (streamedChars == 0 ? 0 : Math.max(1, (streamedChars + 2) / 3));
+                    throw new ClientDisconnectDuringStreamException(
+                            channel.name(), promptTokens, partialCompletion, streamedChars, chunksDelivered, clientIoEx
+                    );
+                }
                 if (line.startsWith("data: ") && !line.equals("data: [DONE]")) {
+                    chunksDelivered++;
                     try {
                         JsonNode node = objectMapper.readTree(line.substring(6));
                         JsonNode usage = node.path("usage");
@@ -291,6 +335,10 @@ public class UpstreamProxyClient {
                         JsonNode deltaContent = node.path("choices").path(0).path("delta").path("content");
                         if (deltaContent.isTextual()) {
                             streamedChars += deltaContent.asText().length();
+                        }
+                        JsonNode reasoningDelta = node.path("choices").path(0).path("delta").path("reasoning_content");
+                        if (reasoningDelta.isTextual()) {
+                            streamedChars += reasoningDelta.asText().length();
                         }
                     } catch (Exception ignored) {
                         // Non-JSON comment or partial metadata frame

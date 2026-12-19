@@ -20,6 +20,7 @@ public class RedisQuotaEngine {
     private final DefaultRedisScript<List> reserveScript;
     private final DefaultRedisScript<List> settleScript;
     private final DefaultRedisScript<List> rollbackScript;
+    private final DefaultRedisScript<List> tpmBucketScript;
     private final long reserveRedisTtlSeconds;
 
     public RedisQuotaEngine(
@@ -31,6 +32,7 @@ public class RedisQuotaEngine {
         this.reserveScript = loadScript("lua/quota_reserve.lua");
         this.settleScript = loadScript("lua/quota_settle.lua");
         this.rollbackScript = loadScript("lua/quota_rollback.lua");
+        this.tpmBucketScript = loadScript("lua/tpm_token_bucket.lua");
     }
 
     private DefaultRedisScript<List> loadScript(String classpathLocation) {
@@ -85,6 +87,28 @@ public class RedisQuotaEngine {
         int code = toInt(raw, 0, 0);
         long balance = toLong(raw, 1, 0L);
         return new RollbackResult(code == 1, balance);
+    }
+
+    /**
+     * Stage-2 TPM deduction after LLM settlement: deducts actual completion_tokens from the API key's
+     * Redis token bucket (cannot be known at Gateway admission time). Never throws to block billing.
+     */
+    public void deductActualCompletionTokens(Long apiKeyId, int tpmLimit, int completionTokens) {
+        if (apiKeyId == null || tpmLimit <= 0 || completionTokens <= 0) {
+            return;
+        }
+        try {
+            redisTemplate.execute(
+                    tpmBucketScript,
+                    List.of(QuotaFlowConstants.REDIS_TPM_LIMIT_PREFIX + apiKeyId),
+                    String.valueOf(System.currentTimeMillis()),
+                    String.valueOf(tpmLimit),
+                    String.valueOf(completionTokens),
+                    "POST_DEDUCT"
+            );
+        } catch (Exception ignored) {
+            // Best-effort post-settlement TPM accounting
+        }
     }
 
     public void setBalanceIfAbsent(Long tenantId, long balanceMicroUsd) {

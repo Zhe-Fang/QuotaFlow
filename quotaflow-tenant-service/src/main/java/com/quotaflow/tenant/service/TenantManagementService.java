@@ -107,6 +107,7 @@ public class TenantManagementService {
                 tenant.getName(),
                 keyEntity.getKeyPrefix(),
                 keyEntity.getRpmLimit(),
+                keyEntity.getTpmLimit(),
                 tenant.getAlertThresholdMicroUsd(),
                 active ? "ACTIVE" : "DISABLED"
         );
@@ -189,6 +190,11 @@ public class TenantManagementService {
 
     @Transactional
     public CreatedApiKeyView createApiKey(Long tenantId, String keyName, int rpmLimit) {
+        return createApiKey(tenantId, keyName, rpmLimit, ApiKeyVerifyResult.DEFAULT_TPM_LIMIT);
+    }
+
+    @Transactional
+    public CreatedApiKeyView createApiKey(Long tenantId, String keyName, int rpmLimit, int tpmLimit) {
         getTenant(tenantId);
         String rawKey = ApiKeyHashUtil.generateRawApiKey();
         String keyHash = ApiKeyHashUtil.sha256Hex(rawKey);
@@ -199,13 +205,15 @@ public class TenantManagementService {
         entity.setKeyPrefix(ApiKeyHashUtil.extractDisplayPrefix(rawKey));
         entity.setKeyHash(keyHash);
         entity.setRpmLimit(Math.max(1, rpmLimit));
+        entity.setTpmLimit(Math.max(100, tpmLimit));
         entity.setStatus("ACTIVE");
         ApiKeyEntity saved = apiKeyRepository.save(entity);
 
-        // Evict any negative cache entry just in case
+        // Evict any negative cache entry in Redis L2 and broadcast to Gateway L1 Caffeine caches
         safeRedisDelete(QuotaFlowConstants.REDIS_API_KEY_CACHE + keyHash);
+        publishApiKeyInvalidation(keyHash);
         return new CreatedApiKeyView(saved.getId(), saved.getTenantId(), saved.getKeyName(),
-                saved.getKeyPrefix(), rawKey, saved.getRpmLimit(), saved.getStatus());
+                saved.getKeyPrefix(), rawKey, saved.getRpmLimit(), saved.getTpmLimit(), saved.getStatus());
     }
 
     @Transactional
@@ -214,8 +222,9 @@ public class TenantManagementService {
                 .orElseThrow(() -> new QuotaFlowException(ErrorCode.API_KEY_INVALID, "API key not found: " + keyId));
         entity.setStatus("DISABLED");
         ApiKeyEntity saved = apiKeyRepository.save(entity);
-        // Update DB first, then delete cache (Cache Aside pattern)
+        // Update DB first, then delete Redis L2 cache and broadcast Pub/Sub eviction to all Gateway L1 caches
         safeRedisDelete(QuotaFlowConstants.REDIS_API_KEY_CACHE + saved.getKeyHash());
+        publishApiKeyInvalidation(saved.getKeyHash());
         return saved;
     }
 
@@ -333,6 +342,14 @@ public class TenantManagementService {
         }
     }
 
+    private void publishApiKeyInvalidation(String keyHash) {
+        try {
+            redisTemplate.convertAndSend(QuotaFlowConstants.REDIS_API_KEY_INVALIDATE_CHANNEL, keyHash);
+        } catch (Exception e) {
+            log.warn("Redis Pub/Sub API key invalidation failed for hash {}: {}", keyHash, e.getMessage());
+        }
+    }
+
     public record CreatedApiKeyView(
             Long keyId,
             Long tenantId,
@@ -340,6 +357,7 @@ public class TenantManagementService {
             String keyPrefix,
             String rawApiKey,
             int rpmLimit,
+            int tpmLimit,
             String status
     ) {
     }

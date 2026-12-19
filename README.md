@@ -4,13 +4,13 @@
 
 **Multi-Tenant AI API Gateway & Real-Time Micro-USD Billing Microservices**
 
-Two-Phase Redis Lua Reserve/Settle · SSE Streaming Metering · Redisson Lock & Ledger Reconciliation · 200K Keyset Deep-Pagination Tuning · Transactional Outbox & DLX Rollback
+Two-Phase Redis Lua Reserve/Settle · SSE Anti-Free-Ride Partial Billing · Java 21 Virtual Threads · Multi-Pod `SKIP LOCKED` Outbox · 3-State Half-Open Circuit Breaker · Caffeine L1 + Redis L2 Pub/Sub · RPM+TPM Dual Limiting
 
 [![CI](https://github.com/lifuxiaojiedegou/QuotaFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lifuxiaojiedegou/QuotaFlow/actions/workflows/ci.yml)
 [![Java 21 + Spring Boot 3.5](https://img.shields.io/badge/Backend-Java%2021%20%2B%20Spring%20Boot%203.5%20%2B%20Spring%20Cloud%202025-6DB33F?logo=springboot&logoColor=white)](pom.xml)
 [![React 19 + TypeScript](https://img.shields.io/badge/Console-React%2019%20%2B%20TypeScript%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
-[![Tests](https://img.shields.io/badge/Tests-36%20Unit%20%2B%2012%20Real--Middleware%20IT-2EA043)](.github/workflows/ci.yml)
-[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20Line-69.29%25%20(Billing%2077.84%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
+[![Tests](https://img.shields.io/badge/Tests-39%20Unit%20%2B%2018%20Real--Middleware%20IT-2EA043)](.github/workflows/ci.yml)
+[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20Line-68.75%25%20(Gateway%2076.67%25%20%C2%B7%20Billing%2074.51%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![MySQL 8.4 200K Pagination](https://img.shields.io/badge/200K%20Deep%20Pagination-95.2ms%20%E2%86%92%200.05ms-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-2496ED?logo=docker&logoColor=white)](docker/docker-compose.full.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -34,10 +34,10 @@ Cleanly scoped to **1 shared contract module + 4 Spring Boot microservices** wit
 ```mermaid
 flowchart TB
     Client["OpenAI SDK / AI Agents / Web Console"]
-    Gateway["quotaflow-gateway (:8080)<br/>Bearer API Key · X-Admin-Token · Lua ZSET RPM · Anti-Spoof Headers"]
-    Tenant["quotaflow-tenant-service (:8081)<br/>Tenants · SHA-256 Keys · Model Pricing · Channels · Cache Aside"]
-    Billing["quotaflow-billing-service (:8082)<br/>Lua 2-Phase Reserve/Settle · SSE Metering · Circuit Breaker · Outbox · Redisson Reconcile"]
-    Ledger["quotaflow-ledger-service (:8083)<br/>Dual-Idempotent Consumer · Keyset Pagination · Alert Cooldown · Delay Rollback · DLQ"]
+    Gateway["quotaflow-gateway (:8080)<br/>Caffeine L1 + Redis L2 Pub/Sub · Lua RPM + TPM · Anti-Spoof · Prometheus"]
+    Tenant["quotaflow-tenant-service (:8081)<br/>Tenants · SHA-256 Keys · Pub/Sub Eviction · Pricing · Channels · Virtual Threads"]
+    Billing["quotaflow-billing-service (:8082)<br/>Lua Reserve/Settle · SSE Partial Billing · 3-State Breaker · SKIP LOCKED Outbox · Virtual Threads"]
+    Ledger["quotaflow-ledger-service (:8083)<br/>Dual-Idempotent Consumer · Keyset Pagination · DLQ Replay · Delay Rollback · MDC"]
     Upstream["Upstream LLM Channels<br/>Built-in Mock Primary/Backup · Any OpenAI-Compatible Endpoint"]
 
     Redis[("Redis 7.4<br/>Atomic Lua Balances · ZSET RPM · Cooldown")]
@@ -75,16 +75,20 @@ flowchart TB
 
 ## Why This Design?
 
-Rather than stopping at a basic reverse proxy, QuotaFlow directly solves six production failure modes of multi-tenant LLM billing with verifiable implementations and real-middleware integration tests:
+Rather than stopping at a basic reverse proxy, QuotaFlow directly solves ten real-world production failure modes of multi-tenant LLM gateways with verifiable implementations and real-middleware integration tests:
 
 | Production Failure Mode | Typical Single-Process / Naive Proxy | QuotaFlow Implementation & Verified Result |
 | :--- | :--- | :--- |
 | **Concurrent overdraw & float rounding drift** | Read-modify-write balance in app memory with `double` USD math | Exact integer `long` micro-USD (`1 USD = 1,000,000`) + 3 atomic Redis Lua scripts (`reserve` → `settle` → `rollback`); **50 concurrent threads** competing for 10 units yield **exactly 10 OK / 40 insufficient / final balance `0`** |
+| **SSE mid-stream disconnect free-riding & thread starvation** | Client aborts after 2K streamed tokens → proxy catches `IOException` and refunds 100%, tripping channel circuit breaker; long SSE holds exhaust Tomcat's 200-thread pool | Distinguishes pre-first-byte upstream errors (failover/full rollback) from mid-stream client aborts (`ClientDisconnectDuringStreamException` → **`PARTIAL` settlement** of delivered tokens without penalizing upstream health); **Java 21 Virtual Threads** + shared pooled `HttpClient` isolate long SSE streams |
+| **Multi-pod Outbox duplicate dispatch & InnoDB lock amplification** | Multiple replicas poll the same `PENDING` rows concurrently; `OR`/`ORDER BY id` triggers `Using filesort` locking all matching rows before `LIMIT` | 2-phase Claim (`PROCESSING` + 30s lease) via `FORCE INDEX (idx_outbox_status_retry)` + **`FOR UPDATE SKIP LOCKED`** matching `(status, next_retry_at, id)` order; verified **3+3 disjoint claims** across overlapping InnoDB transactions with zero blocking + safe DLQ replay endpoint |
+| **Circuit-breaker recovery thundering herd** | Cooldown TTL expires → 100 concurrent requests stampede a half-dead upstream simultaneously | Distributed 3-state circuit breaker (`CLOSED → OPEN → HALF_OPEN`) using Redis `SET NX EX` single-probe lease + exponential backoff cooldown (`30s → 60s → 120s → 240s → 300s`); **6 concurrent threads in `HALF_OPEN`** yield **exactly 1 probe / 5 fast failovers** |
+| **LLM burst bypasses RPM-only limits & hot-key Redis pressure** | A single 80K-token Agent prompt blows past RPM-only limits; every request hits Redis over network RTT | **Two-stage RPM (Lua ZSET sliding window) + TPM (Lua O(1) token bucket)** — zero-copy `Content-Length` edge admission + exact post-settlement `completion_tokens` deduction; **Caffeine L1 (jittered TTL) + Redis L2 + Redis Pub/Sub** key-revocation broadcast (<500ms cross-pod L1 eviction) |
 | **Lock-before-commit race on concurrent top-ups** | `@Transactional` wraps Redisson `RLock`, releasing the lock before MySQL commits | Redisson `RLock` strictly wraps programmatic `TransactionTemplate` (MySQL commits *before* Redis increments and lock releases) + unique `topup_ref`; verified under **8-thread concurrent duplicate top-up IT** |
 | **Orphaned frozen quota on mid-flight crash** | Process crashes during upstream LLM call; reserved budget is leaked forever | Every reservation publishes a `ReserveTimeoutEvent` into a RabbitMQ **TTL + DLX delay queue (60s)**; `ReserveTimeoutConsumer` runs idempotent `quota_rollback.lua` to refund any unsettled lock |
-| **Lost billing ledgers or duplicate MQ accounting** | Fire-and-forget MQ publish loses events on broker blip; retries double-count | `BillingOutboxRelayService` persists `billing_outbox (PENDING)` before publishing with exponential-backoff `@Scheduled` retry; `UsageLedgerConsumer` enforces **Redis `SET NX` + MySQL `uk_request_id` dual idempotency**, manual ACK, and DLQ |
 | **Deep-offset pagination slowdown on audit ledgers** | `ORDER BY occurred_at DESC LIMIT 20 OFFSET 90000` scans & discards 90K rows + runs `COUNT(*)` | Composite Flyway V2 indexes `(tenant_id, id DESC)` + **Keyset cursor pagination** (`id < cursorId`, `limit+1` `hasMore`); MySQL 8.4 `EXPLAIN ANALYZE` on **200K interleaved rows** drops `OFFSET 90K` from **95.20 ms (90,020 rows) → 0.050 ms (40 rows) — 1,904× faster** |
 | **Redis AOF loss / hot-cold balance drift** | Hot Redis balance diverges silently from durable MySQL ledgers | Scheduled Redis→MySQL checkpointing + `POST /api/billing/wallets/{id}/reconcile?autoRepair=true` verifying `totalTopup - ledgerTotalCost` via OpenFeign and repairing both MySQL & Redis atomically under Redisson lock |
+| **Blind production debugging across async services** | No unified trace ID across HTTP/Feign/MQ logs or business Golden Signal metrics | End-to-end **SLF4J MDC** (`requestId`, `tenantId`) across Gateway → OpenFeign → Billing → RabbitMQ headers → Ledger + **`/actuator/prometheus`** Golden Signals (`quotaflow_chat_requests_total`, latency histograms, `quotaflow_tokens_total`, L1/L2 cache tiers, circuit transitions, outbox backlog) |
 
 ---
 
@@ -108,11 +112,11 @@ All numbers are reproducible locally and verified automatically in [GitHub Actio
 
 | Verification Item | Measured Baseline |
 | :--- | :--- |
-| **Automated CI Test Gate** | **36 unit tests + 12 real-middleware integration tests** (`*IT.java`) — 100% passing |
-| **JaCoCo Merged Line Coverage** | **69.29% overall** (`billing` **77.84%** · `gateway` **72.18%** · `ledger` **69.62%** · `tenant` **57.42%**) |
+| **Automated CI Test Gate** | **39 unit tests + 18 real-middleware integration tests** (`*IT.java`, total 57) — 100% passing |
+| **JaCoCo Merged Line Coverage** | **68.75% overall** (`gateway` **76.67%** · `billing` **74.51%** · `ledger` **70.14%** · `tenant` **56.55%**) |
 | **MySQL 8.4 Deep Pagination (200K Rows)** | `OFFSET 90,000`: **95.20 ms** (`90,020` rows) → Keyset `id < cursorId`: **0.050 ms** (`40` rows) (**1,904× speedup**) |
 | **Multi-Concurrency Consistency (10 / 25 / 40c)** | Up to **79.78 req/s** (`P95 171 ms` on single-host Docker + mock upstream); **0 micro-USD drift** across every tier |
-| **Streaming SSE & Multi-Channel Failover** | `POST /v1/chat/completions (stream=true)` forwards `stream_options.include_usage=true` (auto-fallback on HTTP 400); 3 consecutive upstream errors trip 30s Redis cooldown and fail over to backup |
+| **Production Fault-Injection ITs** | Concurrency-verified: **3+3 disjoint `SKIP LOCKED` Outbox**, **1/6 single `HALF_OPEN` probe**, **SSE `PARTIAL` billing**, **Pub/Sub L1 eviction**, **O(1) TPM bucket**, **DLQ replay** |
 
 > *Honest scope note*: Benchmarks run on single-host Docker + built-in mock upstreams to prove concurrency correctness, SQL query plans, and billing zero-drift; they do not claim multi-region cluster throughput or external LLM network latency.
 

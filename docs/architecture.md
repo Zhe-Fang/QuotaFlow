@@ -71,30 +71,33 @@ sequenceDiagram
 ### `quotaflow-gateway` (`:8080`)
 - **`ApiKeyAuthAndRateLimitFilter`** (`GlobalFilter`, `order = -100`):
   - Enforces constant-time `X-Admin-Token` authentication (`MessageDigest.isEqual`) on `/api/**`.
-  - Validates Bearer API keys on `/v1/**` via Reactive Redis cache with `@LoadBalanced WebClient` fallback to `quotaflow-tenant-service`.
-  - Strips client-supplied `X-Tenant-Id` / `X-Api-Key-Id` headers before injecting verified identity headers.
-- **`lua/rpm_sliding_window.lua`**: Atomic Redis `ZSET` 60-second sliding-window rate limiter (`ZREMRANGEBYSCORE` + `ZCARD` + `ZADD` + `EXPIRE`).
+  - Validates Bearer API keys on `/v1/**` via **L1 Caffeine (jittered TTL) → L2 Reactive Redis → L3 `quotaflow-tenant-service`**, with **Redis Pub/Sub (`qf:pubsub:apikey:invalidate`)** sub-second cross-replica L1 eviction on key revocation.
+  - Strips client-supplied `X-Tenant-Id` / `X-Api-Key-Id` / `X-Tpm-Limit` headers before injecting verified identity headers.
+- **Dual-Dimension Rate Limiting**:
+  - `lua/rpm_sliding_window.lua`: Atomic Redis `ZSET` 60-second sliding-window RPM limiter.
+  - `lua/tpm_token_bucket.lua`: Atomic O(1) Redis Hash token-bucket TPM limiter using zero-copy `Content-Length` estimation at admission, paired with post-settlement `completion_tokens` deduction in `billing-service`.
 
 ### `quotaflow-tenant-service` (`:8081`, schema `quotaflow_tenant`)
-- Manages tenants, SHA-256 hashed API keys, model pricing, and prioritized upstream channels.
-- Implements Cache Aside with jittered TTL (`10m + 0..60s`), `60s` `__NULL__` anti-penetration sentinels, and cache eviction on key disable, pricing update, or channel toggle.
-- Exposes OpenAI-compatible `GET /v1/models`.
+- Manages tenants, SHA-256 hashed API keys (with per-key `rpm_limit` & `tpm_limit`, Flyway V4), model pricing, and prioritized upstream channels on **Java 21 Virtual Threads**.
+- Implements Cache Aside with jittered TTL (`10m + 0..60s`), `60s` `__NULL__` anti-penetration sentinels, Redis L2 eviction + **Pub/Sub broadcast** on key disable/create, and exposes OpenAI-compatible `GET /v1/models`.
 
 ### `quotaflow-billing-service` (`:8082`, schema `quotaflow_billing`)
+- **Java 21 Virtual Threads** (`spring.threads.virtual.enabled=true`) + shared virtual-thread-backed `HttpClient` pool for high-concurrency long-lived SSE streams.
 - **Atomic Redis Lua Scripts** (`src/main/resources/lua/`):
-  - `quota_reserve.lua`: Validates existence (`-2`), duplicate request (`-3`), sufficient balance (`-1`), then atomically deducts and writes `qf:reserve:{requestId}` (`RESERVED`).
-  - `quota_settle.lua`: Verifies `status == RESERVED`, applies exact delta (`reserved - actual`), and transitions to `SETTLED`.
-  - `quota_rollback.lua`: Idempotently refunds `RESERVED` locks and transitions to `ROLLED_BACK`.
+  - `quota_reserve.lua` / `quota_settle.lua` / `quota_rollback.lua` + `tpm_token_bucket.lua` (`POST_DEDUCT` stage-2 completion token accounting).
+- **SSE Anti-Free-Ride Partial Billing**: `UpstreamProxyClient` distinguishes pre-first-byte upstream failures (failover / full rollback) from mid-stream client aborts (`ClientDisconnectDuringStreamException` → `PARTIAL` settlement of delivered tokens without falsely penalizing the upstream circuit breaker).
 - **`WalletService` & `WalletReconciliationService`**:
   - Wraps programmatic `TransactionTemplate` strictly inside Redisson `RLock` (`qf:lock:balance:{tenantId}`) so MySQL commits before Redis updates and lock release.
   - Runs `@Scheduled` checkpointing of drifted Redis balances to MySQL, plus deterministic OpenFeign reconciliation (`expected = totalTopup - ledgerTotalCost`) with optional `autoRepair=true`.
-- **`ChannelHealthTracker` & `UpstreamProxyClient`**:
-  - Tracks per-channel failures in Redis (`60s` window; `3` consecutive failures trip a `30s` cooldown with half-open probing if all channels cool down).
-  - Supports non-streaming JSON and `stream=true` SSE forwarding (`stream_options.include_usage=true` with automatic HTTP 400 fallback and character-based usage estimation).
-- **`BillingOutboxRelayService`**: Persists `billing_outbox (PENDING)` prior to RabbitMQ publish with `@Scheduled` exponential-backoff retry.
+- **`ChannelHealthTracker`**:
+  - Distributed Redis 3-state circuit breaker (`CLOSED → OPEN → HALF_OPEN`) with exponential backoff cooldown (`30s → 60s → 120s → 240s → 300s`) and atomic `SET NX EX` single-probe lease to prevent recovery thundering herds.
+- **`BillingOutboxRelayService`**:
+  - 2-phase Claim-then-Publish using `FORCE INDEX (idx_outbox_status_retry)` + `SELECT ... FOR UPDATE SKIP LOCKED` matching `(status, next_retry_at, id)` order (zero `Using filesort` lock amplification), stamping 30s `PROCESSING` leases before releasing DB locks for RabbitMQ I/O.
+- **Observability**: `MdcRequestTraceFilter` + `FeignMdcTraceInterceptor` + AMQP header propagation + `BillingMetrics` exposed at `/actuator/prometheus`.
 
 ### `quotaflow-ledger-service` (`:8083`, schema `quotaflow_ledger`)
-- **`UsageLedgerConsumer`**: Manual ACK, Redis `SET NX` + MySQL `uk_request_id` dual idempotency, 300s low-balance alert cooldown, and DLQ routing (`quotaflow.usage.dlq`) on unrecoverable failure.
+- **`UsageLedgerConsumer`**: Manual ACK, Redis `SET NX` (rolled back on transient DB write failure so DLQ replay never drops valid events) + MySQL `uk_request_id` dual idempotency, 300s low-balance alert cooldown, MDC trace binding, and DLQ routing (`quotaflow.usage.dlq`).
+- **DLQ Operations** (`LedgerQueryController`): `GET /api/ledger/dlq/stats` and `POST /api/ledger/dlq/replay?maxMessages=20` for safe dead-letter inspection and replay.
 - **`ReserveTimeoutConsumer`**: Consumes expired messages from the 60s TTL+DLX delay queue and runs `quota_rollback.lua` to release orphaned reservations.
 - **Keyset Cursor Pagination** (`V2__add_ledger_cursor_indexes.sql` + `LedgerQueryController`): Uses `(tenant_id, id DESC)` and `(tenant_id, model_name, id DESC)` composite indexes with `WHERE id < :cursorId ORDER BY id DESC LIMIT (limit + 1)` to avoid deep `OFFSET` scans and `COUNT(*)` overhead.
 

@@ -3,6 +3,7 @@ package com.quotaflow.ledger;
 import com.quotaflow.common.constant.QuotaFlowConstants;
 import com.quotaflow.common.event.ReserveTimeoutEvent;
 import com.quotaflow.common.event.UsageSettledEvent;
+import com.quotaflow.ledger.controller.LedgerQueryController;
 import com.quotaflow.ledger.repository.AlertRecordRepository;
 import com.quotaflow.ledger.repository.UsageLedgerRepository;
 import org.junit.jupiter.api.Test;
@@ -36,6 +37,9 @@ class LedgerRabbitMqAndDelayRollbackIT {
 
     @Autowired
     private StringRedisTemplate redisTemplate;
+
+    @Autowired
+    private LedgerQueryController ledgerQueryController;
 
     @Test
     void deduplicatesRedeliveredUsageEventAndEnforcesLowBalanceAlertCooldown() throws Exception {
@@ -122,5 +126,42 @@ class LedgerRabbitMqAndDelayRollbackIT {
         assertEquals("ROLLED_BACK_TIMEOUT", redisTemplate.opsForHash().get(resKey, "status"));
         assertTrue(alertRepository.findTop30ByTenantIdOrderByCreatedAtDesc(testTenantId).stream()
                 .anyMatch(a -> "RESERVE_TIMEOUT_ROLLBACK".equals(a.getAlertType())));
+    }
+
+    @Test
+    void replaysDeadLetteredUsageEventBackIntoLedger() throws Exception {
+        long testTenantId = 970_000L + (System.nanoTime() % 20_000L);
+        String reqId = "it-dlq-replay-" + UUID.randomUUID();
+        UsageSettledEvent deadEvent = new UsageSettledEvent(
+                reqId, testTenantId, 1L, "deepseek-flash", "mock-primary",
+                50, 25, 75, 400L, 35L, 999_965L, 1_000_000L, 44L, "PARTIAL", Instant.now()
+        );
+
+        // Route a message directly into the Dead-Letter Queue (simulating transient DB failure)
+        rabbitTemplate.convertAndSend(
+                QuotaFlowConstants.MQ_DLQ_EXCHANGE,
+                QuotaFlowConstants.MQ_USAGE_DLQ_ROUTING_KEY,
+                deadEvent
+        );
+        Thread.sleep(300);
+
+        assertTrue(ledgerQueryController.dlqStats("it-dlq-stats").data().deadLetterCount() >= 1);
+
+        LedgerQueryController.DlqReplayResult replay =
+                ledgerQueryController.replayDlq(20, "it-dlq-replay").data();
+        assertTrue(replay.replayed() >= 1);
+
+        long deadline = System.currentTimeMillis() + 10_000L;
+        while (System.currentTimeMillis() < deadline) {
+            boolean persisted = ledgerRepository.findTop50ByTenantIdOrderByOccurredAtDesc(testTenantId).stream()
+                    .anyMatch(r -> reqId.equals(r.getRequestId()) && "PARTIAL".equals(r.getStatus()));
+            if (persisted) {
+                return;
+            }
+            Thread.sleep(150);
+        }
+        assertTrue(ledgerRepository.findTop50ByTenantIdOrderByOccurredAtDesc(testTenantId).stream()
+                .anyMatch(r -> reqId.equals(r.getRequestId()) && "PARTIAL".equals(r.getStatus())),
+                "Replayed DLQ event must be consumed and persisted with PARTIAL status");
     }
 }

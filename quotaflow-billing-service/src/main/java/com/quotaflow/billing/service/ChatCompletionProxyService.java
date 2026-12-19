@@ -12,6 +12,7 @@ import com.quotaflow.common.openai.ChatCompletionResponse;
 import feign.FeignException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.OutputStream;
@@ -35,6 +36,7 @@ public class ChatCompletionProxyService {
     private final UpstreamProxyClient upstreamProxyClient;
     private final BillingEventPublisher eventPublisher;
     private final BillingOutboxRelayService outboxRelayService;
+    private final BillingMetrics billingMetrics;
 
     public ChatCompletionProxyService(
             TenantServiceClient tenantServiceClient,
@@ -44,12 +46,26 @@ public class ChatCompletionProxyService {
             BillingEventPublisher eventPublisher,
             BillingOutboxRelayService outboxRelayService
     ) {
+        this(tenantServiceClient, quotaEngine, walletService, upstreamProxyClient, eventPublisher, outboxRelayService, null);
+    }
+
+    @Autowired
+    public ChatCompletionProxyService(
+            TenantServiceClient tenantServiceClient,
+            RedisQuotaEngine quotaEngine,
+            WalletService walletService,
+            UpstreamProxyClient upstreamProxyClient,
+            BillingEventPublisher eventPublisher,
+            BillingOutboxRelayService outboxRelayService,
+            BillingMetrics billingMetrics
+    ) {
         this.tenantServiceClient = tenantServiceClient;
         this.quotaEngine = quotaEngine;
         this.walletService = walletService;
         this.upstreamProxyClient = upstreamProxyClient;
         this.eventPublisher = eventPublisher;
         this.outboxRelayService = outboxRelayService;
+        this.billingMetrics = billingMetrics;
     }
 
     public ProxyExecutionResult executeChatCompletion(
@@ -60,7 +76,19 @@ public class ChatCompletionProxyService {
             String idempotencyKey,
             ChatCompletionRequest request
     ) {
-        PreparedReservation prep = prepareReservation(tenantId, apiKeyId, alertThresholdMicroUsd, requestId, idempotencyKey, request);
+        return executeChatCompletion(tenantId, apiKeyId, 60_000, alertThresholdMicroUsd, requestId, idempotencyKey, request);
+    }
+
+    public ProxyExecutionResult executeChatCompletion(
+            Long tenantId,
+            Long apiKeyId,
+            int tpmLimit,
+            long alertThresholdMicroUsd,
+            String requestId,
+            String idempotencyKey,
+            ChatCompletionRequest request
+    ) {
+        PreparedReservation prep = prepareReservation(tenantId, apiKeyId, tpmLimit, alertThresholdMicroUsd, requestId, idempotencyKey, request);
 
         UpstreamProxyClient.UpstreamCallResult upstreamResult;
         try {
@@ -76,7 +104,8 @@ public class ChatCompletionProxyService {
                 upstreamResult.channelName(),
                 completion.usage().promptTokens(),
                 completion.usage().completionTokens(),
-                completion.usage().totalTokens()
+                completion.usage().totalTokens(),
+                "SUCCEEDED"
         );
 
         return new ProxyExecutionResult(
@@ -91,6 +120,18 @@ public class ChatCompletionProxyService {
     public PreparedReservation prepareReservation(
             Long tenantId,
             Long apiKeyId,
+            long alertThresholdMicroUsd,
+            String requestId,
+            String idempotencyKey,
+            ChatCompletionRequest request
+    ) {
+        return prepareReservation(tenantId, apiKeyId, 60_000, alertThresholdMicroUsd, requestId, idempotencyKey, request);
+    }
+
+    public PreparedReservation prepareReservation(
+            Long tenantId,
+            Long apiKeyId,
+            int tpmLimit,
             long alertThresholdMicroUsd,
             String requestId,
             String idempotencyKey,
@@ -124,6 +165,9 @@ public class ChatCompletionProxyService {
 
         RedisQuotaEngine.ReserveResult reserveResult = reserveWithHydration(tenantId, resolvedRequestId, reserveMicroUsd);
         if (reserveResult.isInsufficientQuota()) {
+            if (billingMetrics != null) {
+                billingMetrics.recordQuotaRejected(route.modelName());
+            }
             throw new QuotaFlowException(ErrorCode.INSUFFICIENT_QUOTA,
                     "Insufficient balance: available=" + MicroUsd.formatUsd(reserveResult.balanceMicroUsd())
                             + ", requiredReserve=" + MicroUsd.formatUsd(reserveMicroUsd));
@@ -144,11 +188,11 @@ public class ChatCompletionProxyService {
         ));
 
         return new PreparedReservation(
-                resolvedRequestId, tenantId, apiKeyId, alertThresholdMicroUsd, route, reserveMicroUsd, startNanos
+                resolvedRequestId, tenantId, apiKeyId, tpmLimit, alertThresholdMicroUsd, route, reserveMicroUsd, startNanos
         );
     }
 
-    public void executeStreamingCompletion(
+    public StreamSettlementOutcome executeStreamingCompletion(
             PreparedReservation prep,
             ChatCompletionRequest request,
             OutputStream outputStream
@@ -157,13 +201,32 @@ public class ChatCompletionProxyService {
             UpstreamProxyClient.StreamCallResult streamResult = upstreamProxyClient.streamWithFailover(
                     prep.route().channels(), request, prep.requestId(), outputStream
             );
-            settleAndEnqueueOutbox(
+            SettleSummary settled = settleAndEnqueueOutbox(
                     prep,
                     streamResult.channelName(),
                     streamResult.promptTokens(),
                     streamResult.completionTokens(),
-                    streamResult.totalTokens()
+                    streamResult.totalTokens(),
+                    "SUCCEEDED"
             );
+            return new StreamSettlementOutcome(false, streamResult.channelName(), settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
+        } catch (ClientDisconnectDuringStreamException disconnect) {
+            // Anti-free-ride settlement: client closed SSE mid-stream after upstream consumed tokens.
+            // Settle actual consumed prompt + partial completion tokens and refund unused reserve.
+            int partialTotal = disconnect.getPromptTokens() + disconnect.getPartialCompletionTokens();
+            SettleSummary settled = settleAndEnqueueOutbox(
+                    prep,
+                    disconnect.getChannelName(),
+                    disconnect.getPromptTokens(),
+                    disconnect.getPartialCompletionTokens(),
+                    partialTotal,
+                    "PARTIAL"
+            );
+            log.warn("Client disconnected mid-stream for requestId={}, channel={}, deliveredChunks={}, "
+                            + "settled partial cost={} microUSD (prevented free-ride rollback), balanceAfter={}",
+                    prep.requestId(), disconnect.getChannelName(), disconnect.getChunksDelivered(),
+                    settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
+            return new StreamSettlementOutcome(true, disconnect.getChannelName(), settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
         } catch (Exception ex) {
             rollbackOnFailure(prep, ex);
             throw ex;
@@ -172,6 +235,9 @@ public class ChatCompletionProxyService {
 
     private void rollbackOnFailure(PreparedReservation prep, Exception ex) {
         RedisQuotaEngine.RollbackResult rollback = quotaEngine.rollback(prep.tenantId(), prep.requestId());
+        if (billingMetrics != null) {
+            billingMetrics.recordUpstreamFailure(prep.route().modelName());
+        }
         log.warn("Upstream failed for requestId={}, rolledBack={}, balanceAfter={}, cause={}",
                 prep.requestId(), rollback.rolledBack(), rollback.balanceAfterMicroUsd(), ex.getMessage());
     }
@@ -181,7 +247,8 @@ public class ChatCompletionProxyService {
             String channelName,
             int promptTokens,
             int completionTokens,
-            int totalTokens
+            int totalTokens,
+            String status
     ) {
         long actualCostMicroUsd = MicroUsd.costForTokens(
                 promptTokens,
@@ -192,7 +259,22 @@ public class ChatCompletionProxyService {
         RedisQuotaEngine.SettleResult settleResult = quotaEngine.settle(
                 prep.tenantId(), prep.requestId(), actualCostMicroUsd
         );
+        // Stage-2 TPM accounting: deduct actual completion_tokens from the shared Redis token bucket
+        quotaEngine.deductActualCompletionTokens(prep.apiKeyId(), prep.tpmLimit(), completionTokens);
+
         long latencyMs = (System.nanoTime() - prep.startNanos()) / 1_000_000L;
+        if (billingMetrics != null) {
+            billingMetrics.recordSettlement(
+                    prep.route().modelName(),
+                    channelName,
+                    status,
+                    latencyMs,
+                    promptTokens,
+                    completionTokens,
+                    actualCostMicroUsd,
+                    "PARTIAL".equals(status)
+            );
+        }
 
         outboxRelayService.enqueueAndPublish(new UsageSettledEvent(
                 prep.requestId(),
@@ -208,7 +290,7 @@ public class ChatCompletionProxyService {
                 settleResult.balanceAfterMicroUsd(),
                 prep.alertThresholdMicroUsd(),
                 latencyMs,
-                "SUCCEEDED",
+                status,
                 Instant.now()
         ));
         return new SettleSummary(actualCostMicroUsd, settleResult.balanceAfterMicroUsd());
@@ -238,6 +320,7 @@ public class ChatCompletionProxyService {
             String requestId,
             Long tenantId,
             Long apiKeyId,
+            int tpmLimit,
             long alertThresholdMicroUsd,
             ModelRouteInfo route,
             long reserveMicroUsd,
@@ -252,5 +335,12 @@ public class ChatCompletionProxyService {
             long actualCostMicroUsd,
             long balanceAfterMicroUsd,
             ChatCompletionResponse response
+    ) {}
+
+    public record StreamSettlementOutcome(
+            boolean clientDisconnected,
+            String channelName,
+            long actualCostMicroUsd,
+            long balanceAfterMicroUsd
     ) {}
 }

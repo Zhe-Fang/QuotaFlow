@@ -26,6 +26,15 @@ public class BillingEventPublisher {
                     QuotaFlowConstants.MQ_RESERVE_DELAY_EXCHANGE,
                     QuotaFlowConstants.MQ_RESERVE_DELAY_ROUTING_KEY,
                     event,
+                    msg -> {
+                        if (event.requestId() != null) {
+                            msg.getMessageProperties().setHeader(QuotaFlowConstants.HEADER_REQUEST_ID, event.requestId());
+                        }
+                        if (event.tenantId() != null) {
+                            msg.getMessageProperties().setHeader(QuotaFlowConstants.HEADER_TENANT_ID, String.valueOf(event.tenantId()));
+                        }
+                        return msg;
+                    },
                     new CorrelationData("delay-" + event.requestId())
             );
         } catch (Exception e) {
@@ -38,6 +47,15 @@ public class BillingEventPublisher {
                 QuotaFlowConstants.MQ_EVENTS_EXCHANGE,
                 QuotaFlowConstants.MQ_USAGE_SETTLED_ROUTING_KEY,
                 event,
+                msg -> {
+                    if (event.requestId() != null) {
+                        msg.getMessageProperties().setHeader(QuotaFlowConstants.HEADER_REQUEST_ID, event.requestId());
+                    }
+                    if (event.tenantId() != null) {
+                        msg.getMessageProperties().setHeader(QuotaFlowConstants.HEADER_TENANT_ID, String.valueOf(event.tenantId()));
+                    }
+                    return msg;
+                },
                 new CorrelationData("usage-" + event.requestId())
         );
     }

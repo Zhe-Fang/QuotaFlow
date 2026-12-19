@@ -60,8 +60,11 @@ public class TenantAdminController {
             @Valid @RequestBody CreateKeyRequest request,
             @RequestHeader(value = QuotaFlowConstants.HEADER_REQUEST_ID, required = false) String requestId
     ) {
+        int effectiveTpm = (request.tpmLimit() != null && request.tpmLimit() >= 100)
+                ? request.tpmLimit()
+                : com.quotaflow.common.dto.ApiKeyVerifyResult.DEFAULT_TPM_LIMIT;
         return ApiResponse.ok(
-                service.createApiKey(request.tenantId(), request.keyName(), request.rpmLimit()),
+                service.createApiKey(request.tenantId(), request.keyName(), request.rpmLimit(), effectiveTpm),
                 requestId
         );
     }
@@ -137,7 +140,8 @@ public class TenantAdminController {
     public record CreateKeyRequest(
             @NotNull Long tenantId,
             @NotBlank String keyName,
-            @Min(1) int rpmLimit
+            @Min(1) int rpmLimit,
+            @Min(100) Integer tpmLimit
     ) {}
 
     public record UpsertModelRequest(
