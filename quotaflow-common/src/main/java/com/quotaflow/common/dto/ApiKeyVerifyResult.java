@@ -29,4 +29,8 @@ public record ApiKeyVerifyResult(
     public static ApiKeyVerifyResult invalid() {
         return new ApiKeyVerifyResult(false, null, null, null, null, 0, 0, 0L, "INVALID");
     }
+
+    public static ApiKeyVerifyResult unavailable() {
+        return new ApiKeyVerifyResult(false, null, null, null, null, 0, 0, 0L, "SERVICE_UNAVAILABLE");
+    }
 }

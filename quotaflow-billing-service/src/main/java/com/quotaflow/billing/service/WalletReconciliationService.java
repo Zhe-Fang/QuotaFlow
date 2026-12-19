@@ -21,23 +21,34 @@ public class WalletReconciliationService {
     private final WalletService walletService;
     private final LedgerServiceClient ledgerServiceClient;
     private final BillingOutboxRelayService outboxRelayService;
+    private final RedisQuotaEngine quotaEngine;
 
     public WalletReconciliationService(
             WalletService walletService,
             LedgerServiceClient ledgerServiceClient
     ) {
-        this(walletService, ledgerServiceClient, null);
+        this(walletService, ledgerServiceClient, null, null);
+    }
+
+    public WalletReconciliationService(
+            WalletService walletService,
+            LedgerServiceClient ledgerServiceClient,
+            BillingOutboxRelayService outboxRelayService
+    ) {
+        this(walletService, ledgerServiceClient, outboxRelayService, null);
     }
 
     @Autowired
     public WalletReconciliationService(
             WalletService walletService,
             LedgerServiceClient ledgerServiceClient,
-            BillingOutboxRelayService outboxRelayService
+            BillingOutboxRelayService outboxRelayService,
+            RedisQuotaEngine quotaEngine
     ) {
         this.walletService = walletService;
         this.ledgerServiceClient = ledgerServiceClient;
         this.outboxRelayService = outboxRelayService;
+        this.quotaEngine = quotaEngine;
     }
 
     /**
@@ -61,16 +72,28 @@ public class WalletReconciliationService {
      * (total_topup - ledger_total_cost) and optionally repairs any detected drift.
      */
     public WalletService.ReconciliationReport reconcileTenant(Long tenantId, boolean autoRepair) {
-        if (autoRepair && outboxRelayService != null) {
-            BillingOutboxRelayService.OutboxStats outbox = outboxRelayService.getStats();
-            long inFlightOutbox = outbox.pending() + outbox.processing();
-            if (inFlightOutbox > 0) {
-                throw new QuotaFlowException(
-                        ErrorCode.BAD_REQUEST,
-                        "Cannot auto-repair wallet while " + inFlightOutbox
-                                + " billing outbox event(s) are still in-flight (pending=" + outbox.pending()
-                                + ", processing=" + outbox.processing() + "); retry once outbox drains"
-                );
+        if (autoRepair) {
+            if (outboxRelayService != null) {
+                BillingOutboxRelayService.OutboxStats outbox = outboxRelayService.getStats();
+                long inFlightOutbox = outbox.pending() + outbox.processing();
+                if (inFlightOutbox > 0) {
+                    throw new QuotaFlowException(
+                            ErrorCode.BAD_REQUEST,
+                            "Cannot auto-repair wallet while " + inFlightOutbox
+                                    + " billing outbox event(s) are still in-flight (pending=" + outbox.pending()
+                                    + ", processing=" + outbox.processing() + "); retry once outbox drains"
+                    );
+                }
+            }
+            if (quotaEngine != null) {
+                long activeReserves = quotaEngine.countActiveReservations(tenantId);
+                if (activeReserves > 0) {
+                    throw new QuotaFlowException(
+                            ErrorCode.BAD_REQUEST,
+                            "Cannot auto-repair wallet for tenant " + tenantId + " while " + activeReserves
+                                    + " in-flight reservation(s) are still active; retry once streaming/pending requests complete"
+                    );
+                }
             }
         }
         TenantLedgerTotals totals = ledgerServiceClient.getTenantTotals(tenantId);

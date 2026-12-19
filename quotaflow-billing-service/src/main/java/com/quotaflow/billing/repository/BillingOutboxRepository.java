@@ -2,8 +2,10 @@ package com.quotaflow.billing.repository;
 
 import com.quotaflow.billing.entity.BillingOutboxEntity;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.util.List;
@@ -30,4 +32,30 @@ public interface BillingOutboxRepository extends JpaRepository<BillingOutboxEnti
     );
 
     long countByStatus(String status);
+
+    @Modifying
+    @Transactional
+    @Query(value = """
+            UPDATE billing_outbox
+            SET status = 'SENT', last_error = '', updated_at = :now
+            WHERE id = :id AND status = 'PROCESSING'
+            """, nativeQuery = true)
+    int markSentIfProcessing(@Param("id") Long id, @Param("now") Instant now);
+
+    @Modifying
+    @Transactional
+    @Query(value = """
+            UPDATE billing_outbox
+            SET status = :newStatus, retry_count = :retryCount, next_retry_at = :nextRetryAt,
+                last_error = :lastError, updated_at = :now
+            WHERE id = :id AND status = 'PROCESSING'
+            """, nativeQuery = true)
+    int markFailureIfProcessing(
+            @Param("id") Long id,
+            @Param("newStatus") String newStatus,
+            @Param("retryCount") int retryCount,
+            @Param("nextRetryAt") Instant nextRetryAt,
+            @Param("lastError") String lastError,
+            @Param("now") Instant now
+    );
 }

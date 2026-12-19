@@ -6,8 +6,8 @@ import com.quotaflow.ledger.entity.AlertRecordEntity;
 import com.quotaflow.ledger.entity.UsageLedgerEntity;
 import com.quotaflow.ledger.repository.AlertRecordRepository;
 import com.quotaflow.ledger.repository.UsageLedgerRepository;
+import com.rabbitmq.client.GetResponse;
 import org.springframework.amqp.core.AmqpAdmin;
-import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
@@ -148,6 +148,7 @@ public class LedgerQueryController {
 
     /**
      * Safely replays dead-lettered usage events back into the primary events exchange.
+     * Uses manual basicGet (autoAck=false) + publisher confirms before basicAck so no DLQ message is lost on broker failure.
      */
     @PostMapping("/dlq/replay")
     public ApiResponse<DlqReplayResult> replayDlq(
@@ -158,19 +159,34 @@ public class LedgerQueryController {
             return ApiResponse.ok(new DlqReplayResult(0, 0), requestId);
         }
         int safeMax = Math.max(1, Math.min(maxMessages, 100));
-        int replayed = 0;
-        for (int i = 0; i < safeMax; i++) {
-            Message msg = rabbitTemplate.receive(QuotaFlowConstants.MQ_USAGE_DLQ, 200);
-            if (msg == null) {
-                break;
+        Integer replayedCount = rabbitTemplate.execute(channel -> {
+            channel.confirmSelect();
+            int count = 0;
+            for (int i = 0; i < safeMax; i++) {
+                GetResponse resp = channel.basicGet(QuotaFlowConstants.MQ_USAGE_DLQ, false);
+                if (resp == null) {
+                    break;
+                }
+                long tag = resp.getEnvelope().getDeliveryTag();
+                try {
+                    channel.basicPublish(
+                            QuotaFlowConstants.MQ_EVENTS_EXCHANGE,
+                            QuotaFlowConstants.MQ_USAGE_SETTLED_ROUTING_KEY,
+                            true,
+                            resp.getProps(),
+                            resp.getBody()
+                    );
+                    channel.waitForConfirmsOrDie(5000L);
+                    channel.basicAck(tag, false);
+                    count++;
+                } catch (Exception ex) {
+                    channel.basicNack(tag, false, true);
+                    throw ex;
+                }
             }
-            rabbitTemplate.send(
-                    QuotaFlowConstants.MQ_EVENTS_EXCHANGE,
-                    QuotaFlowConstants.MQ_USAGE_SETTLED_ROUTING_KEY,
-                    msg
-            );
-            replayed++;
-        }
+            return count;
+        });
+        int replayed = replayedCount == null ? 0 : replayedCount;
         return ApiResponse.ok(new DlqReplayResult(replayed, getDlqMessageCount()), requestId);
     }
 

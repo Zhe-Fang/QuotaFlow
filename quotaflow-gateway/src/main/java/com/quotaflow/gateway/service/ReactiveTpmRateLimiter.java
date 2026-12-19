@@ -1,6 +1,8 @@
 package com.quotaflow.gateway.service;
 
 import com.quotaflow.common.constant.QuotaFlowConstants;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -21,8 +23,9 @@ import java.util.List;
 @Component
 public class ReactiveTpmRateLimiter {
 
+    private static final Logger log = LoggerFactory.getLogger(ReactiveTpmRateLimiter.class);
     private static final int MIN_ESTIMATED_TOKENS = 32;
-    private static final int DEFAULT_CHUNKED_TOKENS = 64;
+    private static final int DEFAULT_CHUNKED_TOKENS = 256;
     private static final int MAX_ESTIMATED_TOKENS = 200_000;
 
     private final ReactiveStringRedisTemplate redisTemplate;
@@ -36,17 +39,7 @@ public class ReactiveTpmRateLimiter {
     }
 
     public int estimatePromptTokens(ServerHttpRequest request) {
-        String explicit = request.getHeaders().getFirst(QuotaFlowConstants.HEADER_ESTIMATED_TOKENS);
-        if (explicit != null && !explicit.isBlank()) {
-            try {
-                int parsed = Integer.parseInt(explicit.trim());
-                if (parsed > 0) {
-                    return Math.min(parsed, MAX_ESTIMATED_TOKENS);
-                }
-            } catch (NumberFormatException ignored) {
-                // Fall back to Content-Length estimation
-            }
-        }
+        // Never trust client-supplied X-Estimated-Tokens headers at the public edge (prevents TPM bypass).
         long contentLength = request.getHeaders().getContentLength();
         if (contentLength <= 0) {
             return DEFAULT_CHUNKED_TOKENS;
@@ -76,6 +69,10 @@ public class ReactiveTpmRateLimiter {
                     int allowed = raw.size() > 0 && raw.get(0) != null ? ((Number) raw.get(0)).intValue() : 1;
                     int remaining = raw.size() > 1 && raw.get(1) != null ? ((Number) raw.get(1)).intValue() : 0;
                     return new TpmDecision(allowed == 1, remaining, estimatedTokens);
+                })
+                .onErrorResume(err -> {
+                    log.warn("Redis TPM rate limiter failed for apiKeyId={}, failing open: {}", apiKeyId, err.getMessage());
+                    return Mono.just(new TpmDecision(true, tpmLimit, estimatedTokens));
                 })
                 .defaultIfEmpty(new TpmDecision(true, tpmLimit, estimatedTokens));
     }

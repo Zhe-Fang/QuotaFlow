@@ -163,6 +163,18 @@ class BillingProductionGuardsTest {
         when(walletService.reconcileBalance(1L, 10L, 5000L, true))
                 .thenReturn(new WalletService.ReconciliationReport(1L, 10000L, 10L, 5000L, 5000L, 5000L, 5000L, 0L, true, true, Instant.now()));
         assertTrue(recon.reconcileTenant(1L, true).repaired());
+
+        // Active in-flight reservations also block autoRepair to prevent overwriting frozen holds
+        com.quotaflow.billing.service.RedisQuotaEngine mockQuotaEngine =
+                org.mockito.Mockito.mock(com.quotaflow.billing.service.RedisQuotaEngine.class);
+        when(mockQuotaEngine.countActiveReservations(1L)).thenReturn(2L);
+        WalletReconciliationService guardedRecon = new WalletReconciliationService(
+                walletService, ledgerServiceClient, outboxRelayService, mockQuotaEngine
+        );
+        QuotaFlowException reserveBlocked = assertThrows(QuotaFlowException.class,
+                () -> guardedRecon.reconcileTenant(1L, true));
+        assertEquals(ErrorCode.BAD_REQUEST, reserveBlocked.errorCode());
+        assertTrue(reserveBlocked.getMessage().contains("2 in-flight reservation(s)"));
     }
 
     @Test

@@ -11,6 +11,7 @@ public enum ErrorCode {
     INSUFFICIENT_QUOTA(402, "QF_402_INSUFFICIENT_QUOTA", "Insufficient tenant quota balance"),
     RATE_LIMIT_EXCEEDED(429, "QF_429_RATE_LIMIT_EXCEEDED", "RPM rate limit exceeded"),
     UPSTREAM_UNAVAILABLE(502, "QF_502_UPSTREAM_UNAVAILABLE", "All upstream model channels failed"),
+    SERVICE_UNAVAILABLE(503, "QF_503_SERVICE_UNAVAILABLE", "Downstream service temporarily unavailable"),
     INTERNAL_ERROR(500, "QF_500_INTERNAL_ERROR", "Internal server error");
 
     private final int httpStatus;

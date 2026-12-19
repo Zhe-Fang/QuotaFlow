@@ -93,20 +93,52 @@ export interface TenantEntity {
 export interface ApiKeyEntity {
   id: number;
   tenantId: number;
-  name: string;
+  keyName: string;
   keyPrefix: string;
   rpmLimit: number;
-  enabled: boolean;
+  tpmLimit?: number;
+  status: string;
   createdAt?: string;
 }
 
 export interface IssuedApiKey {
-  id: number;
+  keyId: number;
   tenantId: number;
-  name: string;
+  keyName: string;
   keyPrefix: string;
   rawApiKey: string;
   rpmLimit: number;
+  tpmLimit?: number;
+  status: string;
+}
+
+export function isApiKeyActive(key: Pick<ApiKeyEntity, 'status'>): boolean {
+  return String(key.status || '').toUpperCase() === 'ACTIVE';
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fall through to textarea copy fallback
+    }
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 export interface ModelPricingEntity {
@@ -167,14 +199,19 @@ export async function apiJson<T>(url: string, init: RequestInit = {}): Promise<A
 }
 
 export function formatUsd(micro: number, decimals = 6): string {
-  return '$' + ((Number(micro) || 0) / 1_000_000).toFixed(decimals);
+  const num = (Number(micro) || 0) / 1_000_000;
+  const sign = num < 0 ? '-' : '';
+  return sign + '$' + Math.abs(num).toFixed(decimals);
 }
 
 export function formatShortUsd(micro: number): string {
-  const val = (Number(micro) || 0) / 1_000_000;
-  if (val >= 1) return '$' + val.toFixed(2);
-  if (val >= 0.001) return '$' + val.toFixed(4);
-  return '$' + val.toFixed(4);
+  const num = (Number(micro) || 0) / 1_000_000;
+  const sign = num < 0 ? '-' : '';
+  const abs = Math.abs(num);
+  if (abs === 0) return '$0.00';
+  if (abs >= 1) return sign + '$' + abs.toFixed(2);
+  if (abs >= 0.001) return sign + '$' + abs.toFixed(4);
+  return sign + '$' + abs.toFixed(6);
 }
 
 export function formatNum(n: number): string {

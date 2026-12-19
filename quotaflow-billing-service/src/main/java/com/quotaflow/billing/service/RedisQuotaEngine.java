@@ -55,13 +55,29 @@ public class RedisQuotaEngine {
         return Boolean.TRUE.equals(acquired);
     }
 
+    /**
+     * Releases an idempotency key when a request fails before settlement (e.g. 402/404/502 rollback)
+     * so the client can legitimately retry after topping up or transient failure recovery.
+     */
+    public void releaseIdempotencyKey(Long tenantId, String idempotencyKey) {
+        if (tenantId == null || idempotencyKey == null || idempotencyKey.isBlank()) {
+            return;
+        }
+        try {
+            redisTemplate.delete(QuotaFlowConstants.REDIS_IDEMPOTENCY_PREFIX + tenantId + ":" + idempotencyKey.trim());
+        } catch (Exception ignored) {
+            // Best-effort cleanup
+        }
+    }
+
     public ReserveResult reserve(Long tenantId, String requestId, long reserveMicroUsd) {
         List<?> raw = redisTemplate.execute(
                 reserveScript,
-                List.of(balanceKey(tenantId), reserveKey(requestId)),
+                List.of(balanceKey(tenantId), reserveKey(requestId), activeReserveKey(tenantId)),
                 String.valueOf(reserveMicroUsd),
                 String.valueOf(reserveRedisTtlSeconds),
-                String.valueOf(tenantId)
+                String.valueOf(tenantId),
+                requestId
         );
         int code = toInt(raw, 0, -2);
         long balance = toLong(raw, 1, 0L);
@@ -71,30 +87,60 @@ public class RedisQuotaEngine {
     public SettleResult settle(Long tenantId, String requestId, long actualCostMicroUsd) {
         List<?> raw = redisTemplate.execute(
                 settleScript,
-                List.of(balanceKey(tenantId), reserveKey(requestId)),
-                String.valueOf(actualCostMicroUsd)
+                List.of(balanceKey(tenantId), reserveKey(requestId), activeReserveKey(tenantId)),
+                String.valueOf(actualCostMicroUsd),
+                requestId
         );
         int code = toInt(raw, 0, -1);
         long balance = toLong(raw, 1, 0L);
-        return new SettleResult(code == 1, balance);
+        return new SettleResult(code == 1 || code == 2, balance, code);
     }
 
     public RollbackResult rollback(Long tenantId, String requestId) {
         List<?> raw = redisTemplate.execute(
                 rollbackScript,
-                List.of(balanceKey(tenantId), reserveKey(requestId))
+                List.of(balanceKey(tenantId), reserveKey(requestId), activeReserveKey(tenantId)),
+                requestId
         );
         int code = toInt(raw, 0, 0);
         long balance = toLong(raw, 1, 0L);
-        return new RollbackResult(code == 1, balance);
+        return new RollbackResult(code == 1, balance, code);
     }
 
     /**
-     * Stage-2 TPM deduction after LLM settlement: deducts actual completion_tokens from the API key's
-     * Redis token bucket (cannot be known at Gateway admission time). Never throws to block billing.
+     * Counts genuinely active (status=RESERVED) in-flight reservations for a tenant while pruning stale set entries.
      */
-    public void deductActualCompletionTokens(Long apiKeyId, int tpmLimit, int completionTokens) {
-        if (apiKeyId == null || tpmLimit <= 0 || completionTokens <= 0) {
+    public long countActiveReservations(Long tenantId) {
+        if (tenantId == null) {
+            return 0L;
+        }
+        try {
+            String activeKey = activeReserveKey(tenantId);
+            java.util.Set<String> members = redisTemplate.opsForSet().members(activeKey);
+            if (members == null || members.isEmpty()) {
+                return 0L;
+            }
+            long active = 0L;
+            for (String reqId : members) {
+                Object status = redisTemplate.opsForHash().get(reserveKey(reqId), "status");
+                if ("RESERVED".equals(status)) {
+                    active++;
+                } else {
+                    redisTemplate.opsForSet().remove(activeKey, reqId);
+                }
+            }
+            return active;
+        } catch (Exception e) {
+            return 0L;
+        }
+    }
+
+    /**
+     * Stage-2 TPM deduction after LLM settlement: deducts additional tokens beyond Gateway stage-1 estimate
+     * (covering actual completion_tokens + any prompt underestimation). Never throws to block billing.
+     */
+    public void deductActualCompletionTokens(Long apiKeyId, int tpmLimit, int additionalTokens) {
+        if (apiKeyId == null || tpmLimit <= 0 || additionalTokens <= 0) {
             return;
         }
         try {
@@ -103,7 +149,7 @@ public class RedisQuotaEngine {
                     List.of(QuotaFlowConstants.REDIS_TPM_LIMIT_PREFIX + apiKeyId),
                     String.valueOf(System.currentTimeMillis()),
                     String.valueOf(tpmLimit),
-                    String.valueOf(completionTokens),
+                    String.valueOf(additionalTokens),
                     "POST_DEDUCT"
             );
         } catch (Exception ignored) {
@@ -140,6 +186,10 @@ public class RedisQuotaEngine {
         return QuotaFlowConstants.REDIS_RESERVE_PREFIX + requestId;
     }
 
+    public static String activeReserveKey(Long tenantId) {
+        return QuotaFlowConstants.REDIS_TENANT_RESERVE_ACTIVE_PREFIX + tenantId;
+    }
+
     private int toInt(List<?> raw, int idx, int fallback) {
         if (raw == null || raw.size() <= idx || raw.get(idx) == null) {
             return fallback;
@@ -161,7 +211,18 @@ public class RedisQuotaEngine {
         public boolean isDuplicate() { return code == -3; }
     }
 
-    public record SettleResult(boolean settled, long balanceAfterMicroUsd) {}
+    public record SettleResult(boolean settled, long balanceAfterMicroUsd, int code) {
+        public SettleResult(boolean settled, long balanceAfterMicroUsd) {
+            this(settled, balanceAfterMicroUsd, settled ? 1 : -1);
+        }
+        public boolean isBalanceMissing() { return code == -2; }
+        public boolean isLateCompensated() { return code == 2; }
+    }
 
-    public record RollbackResult(boolean rolledBack, long balanceAfterMicroUsd) {}
+    public record RollbackResult(boolean rolledBack, long balanceAfterMicroUsd, int code) {
+        public RollbackResult(boolean rolledBack, long balanceAfterMicroUsd) {
+            this(rolledBack, balanceAfterMicroUsd, rolledBack ? 1 : 0);
+        }
+        public boolean isBalanceMissing() { return code == -2; }
+    }
 }

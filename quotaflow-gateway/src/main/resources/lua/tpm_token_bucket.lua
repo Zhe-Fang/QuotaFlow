@@ -31,10 +31,11 @@ else
 end
 
 if mode == 'POST_DEDUCT' then
-    tokens = math.max(0, tokens - requested)
+    -- Allow bounded negative debt (down to -capacity) so oversized outputs cannot bypass subsequent TPM checks
+    tokens = math.max(-capacity, tokens - requested)
     redis.call('HSET', key, 'tokens', tostring(tokens), 'last_refill_ms', tostring(last_refill_ms))
     redis.call('EXPIRE', key, 120)
-    return {1, math.floor(tokens)}
+    return {1, math.max(0, math.floor(tokens))}
 end
 
 if tokens >= requested then
@@ -46,5 +47,5 @@ else
     -- Persist refilled timestamp without deducting so subsequent checks see accurate refill state
     redis.call('HSET', key, 'tokens', tostring(tokens), 'last_refill_ms', tostring(last_refill_ms))
     redis.call('EXPIRE', key, 120)
-    return {0, math.floor(tokens)}
+    return {0, math.max(0, math.floor(tokens))}
 end

@@ -56,21 +56,36 @@ public class ReserveTimeoutConsumer {
                 MDC.put(QuotaFlowConstants.MDC_TENANT_ID, String.valueOf(event.tenantId()));
                 String balanceKey = QuotaFlowConstants.REDIS_BALANCE_PREFIX + event.tenantId();
                 String reserveKey = QuotaFlowConstants.REDIS_RESERVE_PREFIX + event.requestId();
-                List<?> result = redisTemplate.execute(rollbackScript, List.of(balanceKey, reserveKey));
+                String activeKey = QuotaFlowConstants.REDIS_TENANT_RESERVE_ACTIVE_PREFIX + event.tenantId();
+                List<?> result = redisTemplate.execute(
+                        rollbackScript,
+                        List.of(balanceKey, reserveKey, activeKey),
+                        event.requestId()
+                );
                 int code = (result != null && !result.isEmpty() && result.get(0) != null)
                         ? ((Number) result.get(0)).intValue() : 0;
                 long balanceAfter = (result != null && result.size() > 1 && result.get(1) != null)
                         ? ((Number) result.get(1)).longValue() : 0L;
 
+                if (code == -2) {
+                    throw new IllegalStateException("Balance key missing in Redis during timeout rollback for tenantId="
+                            + event.tenantId() + ", requestId=" + event.requestId());
+                }
+
                 if (code == 1) {
-                    AlertRecordEntity alert = new AlertRecordEntity();
-                    alert.setTenantId(event.tenantId());
-                    alert.setAlertType("RESERVE_TIMEOUT_ROLLBACK");
-                    alert.setBalanceMicroUsd(balanceAfter);
-                    alert.setThresholdMicroUsd(event.reservedMicroUsd());
-                    alert.setMessage("Auto-refunded orphaned reservation " + event.requestId()
-                            + " (" + MicroUsd.formatUsd(event.reservedMicroUsd()) + ") after timeout");
-                    alertRepository.save(alert);
+                    try {
+                        AlertRecordEntity alert = new AlertRecordEntity();
+                        alert.setTenantId(event.tenantId());
+                        alert.setAlertType("RESERVE_TIMEOUT_ROLLBACK");
+                        alert.setBalanceMicroUsd(balanceAfter);
+                        alert.setThresholdMicroUsd(event.reservedMicroUsd());
+                        alert.setMessage("Auto-refunded orphaned reservation " + event.requestId()
+                                + " (" + MicroUsd.formatUsd(event.reservedMicroUsd()) + ") after timeout");
+                        alertRepository.save(alert);
+                    } catch (Exception alertEx) {
+                        log.warn("Refund succeeded for requestId={}, but saving timeout alert failed: {}",
+                                event.requestId(), alertEx.getMessage());
+                    }
                     log.warn("Auto-rolled back orphaned reservation requestId={}, refunded={} microUSD",
                             event.requestId(), event.reservedMicroUsd());
                 }

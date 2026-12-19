@@ -16,7 +16,7 @@ import org.springframework.context.annotation.Configuration;
 @Configuration
 public class RabbitMqLedgerConfig {
 
-    @Value("${quotaflow.reserve.timeout-ms:60000}")
+    @Value("${quotaflow.reserve.timeout-ms:180000}")
     private int reserveTimeoutMs;
 
     @Bean
@@ -88,8 +88,23 @@ public class RabbitMqLedgerConfig {
     }
 
     @Bean
+    public Queue reserveTimeoutDlq() {
+        return QueueBuilder.durable(QuotaFlowConstants.MQ_RESERVE_TIMEOUT_DLQ).build();
+    }
+
+    @Bean
+    public Binding reserveTimeoutDlqBinding() {
+        return BindingBuilder.bind(reserveTimeoutDlq())
+                .to(dlqExchange())
+                .with(QuotaFlowConstants.MQ_RESERVE_TIMEOUT_DLQ_ROUTING_KEY);
+    }
+
+    @Bean
     public Queue reserveTimeoutQueue() {
-        return QueueBuilder.durable(QuotaFlowConstants.MQ_RESERVE_TIMEOUT_QUEUE).build();
+        return QueueBuilder.durable(QuotaFlowConstants.MQ_RESERVE_TIMEOUT_QUEUE)
+                .withArgument("x-dead-letter-exchange", QuotaFlowConstants.MQ_DLQ_EXCHANGE)
+                .withArgument("x-dead-letter-routing-key", QuotaFlowConstants.MQ_RESERVE_TIMEOUT_DLQ_ROUTING_KEY)
+                .build();
     }
 
     @Bean

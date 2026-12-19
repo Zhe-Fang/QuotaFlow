@@ -66,10 +66,19 @@ public class UsageLedgerConsumer {
             }
             processEvent(event);
             channel.basicAck(deliveryTag, false);
-        } catch (DataIntegrityViolationException duplicate) {
-            // Layer-2 DB unique constraint caught duplicate redelivery -> safe to ACK
-            log.info("Duplicate UsageSettledEvent ignored by DB unique key: requestId={}", event.requestId());
-            channel.basicAck(deliveryTag, false);
+        } catch (DataIntegrityViolationException ex) {
+            if (isDuplicateKeyViolation(ex)) {
+                // Layer-2 DB unique constraint caught duplicate redelivery -> safe to ACK
+                log.info("Duplicate UsageSettledEvent ignored by DB unique key: requestId={}",
+                        event == null ? "null" : event.requestId());
+                channel.basicAck(deliveryTag, false);
+            } else {
+                // Non-duplicate integrity failure (e.g., data truncation / schema error): NEVER silently drop bill!
+                evictRedisDedup(event);
+                log.error("Non-duplicate DataIntegrityViolationException for requestId={}, routing to DLQ: {}",
+                        event == null ? "null" : event.requestId(), ex.getMessage(), ex);
+                channel.basicNack(deliveryTag, false, false);
+            }
         } catch (Exception ex) {
             // Reject without requeue so RabbitMQ routes to dead-letter queue (quotaflow.usage.dlq)
             log.error("Failed to consume UsageSettledEvent requestId={}, routing to DLQ: {}",
@@ -125,6 +134,39 @@ public class UsageLedgerConsumer {
         maybeEmitLowBalanceAlert(event);
     }
 
+    private boolean isDuplicateKeyViolation(DataIntegrityViolationException ex) {
+        Throwable cursor = ex;
+        while (cursor != null) {
+            if (cursor instanceof java.sql.SQLException sqlEx) {
+                if (sqlEx.getErrorCode() == 1062) {
+                    return true;
+                }
+            }
+            String msg = cursor.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase();
+                if (lower.contains("duplicate entry")
+                        || lower.contains("duplicate key")
+                        || lower.contains("uk_request_id")
+                        || lower.contains("unique constraint")) {
+                    return true;
+                }
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
+    }
+
+    private void evictRedisDedup(UsageSettledEvent event) {
+        if (event == null || event.requestId() == null || event.requestId().isBlank()) {
+            return;
+        }
+        try {
+            redisTemplate.delete(QuotaFlowConstants.REDIS_LEDGER_DEDUP_PREFIX + event.requestId());
+        } catch (Exception ignored) {
+        }
+    }
+
     private void maybeEmitLowBalanceAlert(UsageSettledEvent event) {
         if (event.alertThresholdMicroUsd() <= 0) {
             return;
@@ -133,20 +175,29 @@ public class UsageLedgerConsumer {
             return;
         }
         String cooldownKey = QuotaFlowConstants.REDIS_ALERT_COOLDOWN_PREFIX + event.tenantId();
-        Boolean allowed = redisTemplate.opsForValue()
-                .setIfAbsent(cooldownKey, event.requestId(), Duration.ofSeconds(alertCooldownSeconds));
-        if (!Boolean.TRUE.equals(allowed)) {
-            return;
-        }
+        try {
+            Boolean allowed = redisTemplate.opsForValue()
+                    .setIfAbsent(cooldownKey, event.requestId(), Duration.ofSeconds(alertCooldownSeconds));
+            if (!Boolean.TRUE.equals(allowed)) {
+                return;
+            }
 
-        AlertRecordEntity alert = new AlertRecordEntity();
-        alert.setTenantId(event.tenantId());
-        alert.setAlertType("LOW_BALANCE");
-        alert.setBalanceMicroUsd(event.balanceAfterMicroUsd());
-        alert.setThresholdMicroUsd(event.alertThresholdMicroUsd());
-        alert.setMessage("Tenant " + event.tenantId() + " balance " + MicroUsd.formatUsd(event.balanceAfterMicroUsd())
-                + " dropped below threshold " + MicroUsd.formatUsd(event.alertThresholdMicroUsd()));
-        alertRepository.save(alert);
-        log.warn("Low balance alert emitted for tenant {}: {}", event.tenantId(), alert.getMessage());
+            AlertRecordEntity alert = new AlertRecordEntity();
+            alert.setTenantId(event.tenantId());
+            alert.setAlertType("LOW_BALANCE");
+            alert.setBalanceMicroUsd(event.balanceAfterMicroUsd());
+            alert.setThresholdMicroUsd(event.alertThresholdMicroUsd());
+            alert.setMessage("Tenant " + event.tenantId() + " balance " + MicroUsd.formatUsd(event.balanceAfterMicroUsd())
+                    + " dropped below threshold " + MicroUsd.formatUsd(event.alertThresholdMicroUsd()));
+            alertRepository.save(alert);
+            log.warn("Low balance alert emitted for tenant {}: {}", event.tenantId(), alert.getMessage());
+        } catch (Exception ex) {
+            // Usage ledger is already durably saved; do NOT route the bill to DLQ on auxiliary alert failure
+            try {
+                redisTemplate.delete(cooldownKey);
+            } catch (Exception ignored) {
+            }
+            log.warn("Failed to emit low-balance alert for tenant {}: {}", event.tenantId(), ex.getMessage());
+        }
     }
 }

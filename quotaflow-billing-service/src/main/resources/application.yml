@@ -38,9 +38,11 @@ spring:
 
 quotaflow:
   reserve:
-    # Delay queue TTL (ms): un-settled reservations auto-rollback after 60s
-    timeout-ms: ${QF_RESERVE_TIMEOUT_MS:60000}
+    # Delay queue TTL (ms): un-settled reservations auto-rollback after 180s (covers long reasoning/SSE streams)
+    timeout-ms: ${QF_RESERVE_TIMEOUT_MS:180000}
     redis-ttl-seconds: 3600
+  wallet:
+    sync-interval-ms: ${QF_WALLET_SYNC_INTERVAL_MS:30000}
 
 management:
   endpoints:

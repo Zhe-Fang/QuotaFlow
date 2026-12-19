@@ -28,6 +28,8 @@ spring:
     port: ${QF_RABBITMQ_PORT:5672}
     username: ${QF_RABBITMQ_USER:quotaflow}
     password: ${QF_RABBITMQ_PASS:quotaflow_mq_pass}
+    publisher-confirm-type: correlated
+    publisher-returns: true
     listener:
       simple:
         acknowledge-mode: manual
@@ -40,7 +42,7 @@ spring:
 
 quotaflow:
   reserve:
-    timeout-ms: ${QF_RESERVE_TIMEOUT_MS:60000}
+    timeout-ms: ${QF_RESERVE_TIMEOUT_MS:180000}
   alert:
     cooldown-seconds: 300
 

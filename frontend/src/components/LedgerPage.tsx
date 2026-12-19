@@ -4,6 +4,8 @@ import { TenantEntity, UsageRecord, formatChannelName, formatTime, formatUsd } f
 interface LedgerPageProps {
   records: UsageRecord[];
   tenants: TenantEntity[];
+  tenantFilter: string;
+  onTenantFilterChange: (tenantId: string) => void;
   hasMore: boolean;
   loadingMore: boolean;
   onLoadMore: () => void;
@@ -13,12 +15,13 @@ interface LedgerPageProps {
 export function LedgerPage({
   records,
   tenants,
+  tenantFilter,
+  onTenantFilterChange,
   hasMore,
   loadingMore,
   onLoadMore,
   onInspect,
 }: LedgerPageProps) {
-  const [tenantFilter, setTenantFilter] = useState('');
   const [query, setQuery] = useState('');
 
   const filtered = useMemo(() => {
@@ -46,7 +49,7 @@ export function LedgerPage({
               className="select"
               style={{ width: 170 }}
               value={tenantFilter}
-              onChange={(e) => setTenantFilter(e.target.value)}
+              onChange={(e) => onTenantFilterChange(e.target.value)}
               aria-label="按租户筛选"
             >
               <option value="">全部租户</option>

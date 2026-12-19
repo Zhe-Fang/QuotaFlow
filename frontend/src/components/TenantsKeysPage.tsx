@@ -1,6 +1,14 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Copy } from 'lucide-react';
-import { ApiKeyEntity, IssuedApiKey, TenantEntity, apiJson, formatShortUsd } from '../api/client';
+import {
+  ApiKeyEntity,
+  IssuedApiKey,
+  TenantEntity,
+  apiJson,
+  copyToClipboard,
+  formatShortUsd,
+  isApiKeyActive,
+} from '../api/client';
 
 interface TenantsKeysPageProps {
   tenants: TenantEntity[];
@@ -14,8 +22,15 @@ export function TenantsKeysPage({ tenants, keys, onRefresh, onNotify }: TenantsK
   const [thresholdUsd, setThresholdUsd] = useState('1.00');
   const [keyTenantId, setKeyTenantId] = useState<number>(tenants[0]?.id || 1);
   const [keyName, setKeyName] = useState('业务接入密钥');
-  const [rpmLimit, setRpmLimit] = useState(60);
+  const [rpmLimit, setRpmLimit] = useState('60');
+  const [tpmLimit, setTpmLimit] = useState('60000');
   const [issuedKey, setIssuedKey] = useState<IssuedApiKey | null>(null);
+
+  useEffect(() => {
+    if (tenants.length > 0 && !tenants.some((t) => t.id === keyTenantId)) {
+      setKeyTenantId(tenants[0].id);
+    }
+  }, [tenants, keyTenantId]);
 
   const nameOfTenant = (id: number) => tenants.find((t) => t.id === id)?.name || `租户 #${id}`;
 
@@ -23,13 +38,17 @@ export function TenantsKeysPage({ tenants, keys, onRefresh, onNotify }: TenantsK
     if (!tenantName.trim()) return onNotify('请填写租户名称', true);
     const alertThresholdMicroUsd = Math.max(0, Math.round((Number(thresholdUsd) || 0) * 1_000_000));
     try {
-      await apiJson('/api/tenant/tenants', {
+      const created = await apiJson<TenantEntity>('/api/tenant/tenants', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: tenantName.trim(), alertThresholdMicroUsd }),
       });
+      // Lazily initialize billing wallet so the newly created tenant appears immediately in Overview wallets
+      if (created.data?.id) {
+        await apiJson(`/api/billing/wallets/${created.data.id}`).catch(() => undefined);
+      }
       setTenantName('');
-      onNotify('租户已创建');
+      onNotify('租户已创建并初始化钱包');
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '创建租户失败', true);
@@ -38,14 +57,17 @@ export function TenantsKeysPage({ tenants, keys, onRefresh, onNotify }: TenantsK
 
   async function handleIssueKey() {
     if (!keyName.trim()) return onNotify('请填写密钥名称', true);
+    const parsedRpm = Math.max(1, Math.floor(Number(rpmLimit) || 60));
+    const parsedTpm = Math.max(100, Math.floor(Number(tpmLimit) || 60000));
     try {
       const res = await apiJson<IssuedApiKey>('/api/tenant/keys', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           tenantId: keyTenantId || tenants[0]?.id || 1,
-          name: keyName.trim(),
-          rpmLimit,
+          keyName: keyName.trim(),
+          rpmLimit: parsedRpm,
+          tpmLimit: parsedTpm,
         }),
       });
       setIssuedKey(res.data);
@@ -85,9 +107,9 @@ export function TenantsKeysPage({ tenants, keys, onRefresh, onNotify }: TenantsK
           <button
             type="button"
             className="btn btn-sm"
-            onClick={() => {
-              navigator.clipboard?.writeText(issuedKey.rawApiKey);
-              onNotify('已复制 API Key');
+            onClick={async () => {
+              const copied = await copyToClipboard(issuedKey.rawApiKey);
+              onNotify(copied ? '已复制 API Key' : '浏览器禁止自动复制，请手动选中上方密钥复制', !copied);
             }}
           >
             <Copy />
@@ -163,18 +185,31 @@ export function TenantsKeysPage({ tenants, keys, onRefresh, onNotify }: TenantsK
                   type="number"
                   min={1}
                   value={rpmLimit}
-                  onChange={(e) => setRpmLimit(Number(e.target.value) || 60)}
+                  onChange={(e) => setRpmLimit(e.target.value)}
                 />
               </div>
             </div>
-            <div className="field">
-              <label htmlFor="k-name">密钥备注名</label>
-              <input
-                id="k-name"
-                className="input"
-                value={keyName}
-                onChange={(e) => setKeyName(e.target.value)}
-              />
+            <div className="field-grid">
+              <div className="field">
+                <label htmlFor="k-name">密钥备注名</label>
+                <input
+                  id="k-name"
+                  className="input"
+                  value={keyName}
+                  onChange={(e) => setKeyName(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="k-tpm">每分钟 Token 限额 (TPM)</label>
+                <input
+                  id="k-tpm"
+                  className="input mono"
+                  type="number"
+                  min={100}
+                  value={tpmLimit}
+                  onChange={(e) => setTpmLimit(e.target.value)}
+                />
+              </div>
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button type="button" className="btn btn-primary btn-sm" onClick={handleIssueKey}>
@@ -213,26 +248,29 @@ export function TenantsKeysPage({ tenants, keys, onRefresh, onNotify }: TenantsK
               ) : (
                 keys.map((k) => {
                   const tenant = tenants.find((t) => t.id === k.tenantId);
+                  const active = isApiKeyActive(k);
                   return (
                     <tr key={k.id}>
                       <td>
-                        <strong>{k.name}</strong>
+                        <strong>{k.keyName}</strong>
                       </td>
                       <td>
                         {nameOfTenant(k.tenantId)}
                         <span className="tenant-id-tag mono">(#{k.tenantId})</span>
                       </td>
                       <td className="mono">{k.keyPrefix}</td>
-                      <td className="mono">{k.rpmLimit} 次/分</td>
+                      <td className="mono">
+                        {k.rpmLimit} RPM / {(k.tpmLimit ?? 60000).toLocaleString('en-US')} TPM
+                      </td>
                       <td className="mono">{formatShortUsd(tenant?.alertThresholdMicroUsd ?? 0)}</td>
                       <td>
                         <span className="status-cell">
-                          <span className={`dot ${k.enabled ? 'ok' : 'err'}`} />
-                          <span>{k.enabled ? '启用中' : '已吊销'}</span>
+                          <span className={`dot ${active ? 'ok' : 'err'}`} />
+                          <span>{active ? '启用中' : '已吊销'}</span>
                         </span>
                       </td>
                       <td>
-                        {k.enabled ? (
+                        {active ? (
                           <button
                             type="button"
                             className="text-action danger"

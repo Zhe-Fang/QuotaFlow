@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertRecord,
   ApiKeyEntity,
@@ -50,8 +50,10 @@ export function App() {
   const [breakdown, setBreakdown] = useState<UsageBreakdown>({ byModel: [], byChannel: [] });
   const [wallets, setWallets] = useState<WalletSnapshot[]>([]);
   const [usage, setUsage] = useState<UsageRecord[]>([]);
+  const [ledgerTenantFilter, setLedgerTenantFilter] = useState('');
   const [nextCursor, setNextCursor] = useState<number | null>(null);
   const [hasMore, setHasMore] = useState(false);
+  const ledgerEpochRef = useRef(0);
   const [alerts, setAlerts] = useState<AlertRecord[]>([]);
   const [tenants, setTenants] = useState<TenantEntity[]>([]);
   const [keys, setKeys] = useState<ApiKeyEntity[]>([]);
@@ -83,12 +85,29 @@ export function App() {
     }, 3000);
   }, []);
 
-  const refreshAll = useCallback(async () => {
+  const handleAuthError = useCallback((err: unknown, fallback: string) => {
+    if (err instanceof UnauthorizedError) {
+      setAdminToken('');
+      setUnlocked(false);
+      setAdminError('管理口令无效或已过期，请重新输入。');
+      setAdminModalOpen(true);
+    } else {
+      notify(err instanceof Error ? err.message : fallback, true);
+    }
+  }, [notify]);
+
+  const refreshAll = useCallback(async (tenantOverride?: string) => {
     if (!getAdminToken()) {
       setUnlocked(false);
       setAdminModalOpen(true);
       return;
     }
+    const activeTenant = tenantOverride !== undefined ? tenantOverride : ledgerTenantFilter;
+    const epoch = ++ledgerEpochRef.current;
+    const pageUrl = activeTenant
+      ? `/api/ledger/usage/page?limit=25&tenantId=${encodeURIComponent(activeTenant)}`
+      : '/api/ledger/usage/page?limit=25';
+
     setLoading(true);
     try {
       const [sumRes, brkRes, walRes, pageRes, altRes, tenRes, keyRes, modRes, chRes] =
@@ -96,7 +115,7 @@ export function App() {
           apiJson<UsageSummary>('/api/ledger/summary'),
           apiJson<UsageBreakdown>('/api/ledger/breakdown'),
           apiJson<WalletSnapshot[]>('/api/billing/wallets'),
-          apiJson<CursorPage<UsageRecord>>('/api/ledger/usage/page?limit=25'),
+          apiJson<CursorPage<UsageRecord>>(pageUrl),
           apiJson<AlertRecord[]>('/api/ledger/alerts'),
           apiJson<TenantEntity[]>('/api/tenant/tenants'),
           apiJson<ApiKeyEntity[]>('/api/tenant/keys'),
@@ -104,6 +123,7 @@ export function App() {
           apiJson<UpstreamChannelEntity[]>('/api/tenant/channels'),
         ]);
 
+      if (epoch !== ledgerEpochRef.current) return;
       setSummary(sumRes.data);
       setBreakdown(brkRes.data || { byModel: [], byChannel: [] });
       setWallets(walRes.data || []);
@@ -117,18 +137,11 @@ export function App() {
       setChannels(chRes.data || []);
       setUnlocked(true);
     } catch (err) {
-      if (err instanceof UnauthorizedError) {
-        setAdminToken('');
-        setUnlocked(false);
-        setAdminError('管理口令无效或已过期，请重新输入。');
-        setAdminModalOpen(true);
-      } else {
-        notify(err instanceof Error ? err.message : '数据加载失败', true);
-      }
+      handleAuthError(err, '数据加载失败');
     } finally {
       setLoading(false);
     }
-  }, [notify]);
+  }, [handleAuthError, ledgerTenantFilter]);
 
   useEffect(() => {
     if (getAdminToken()) {
@@ -149,10 +162,14 @@ export function App() {
       setAdminModalOpen(false);
       notify('管理权限验证通过');
       refreshAll();
-    } catch {
-      setAdminToken('');
-      setUnlocked(false);
-      setAdminError('管理口令错误，请检查后重试。');
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setAdminToken('');
+        setUnlocked(false);
+        setAdminError('管理口令错误，请检查后重试。');
+      } else {
+        setAdminError(err instanceof Error ? `后端暂不可用：${err.message}` : '服务连接失败，请稍后重试。');
+      }
     }
   }
 
@@ -167,7 +184,7 @@ export function App() {
       notify(`已为租户 #${tenantId} 充值 ${formatUsd(amountMicroUsd, 2)}`);
       refreshAll();
     } catch (err) {
-      notify(err instanceof Error ? err.message : '充值失败', true);
+      handleAuthError(err, '充值失败');
     }
   }
 
@@ -177,7 +194,7 @@ export function App() {
       notify(`租户 #${tenantId} 余额已同步`);
       refreshAll();
     } catch (err) {
-      notify(err instanceof Error ? err.message : '同步失败', true);
+      handleAuthError(err, '同步失败');
     }
   }
 
@@ -195,17 +212,25 @@ export function App() {
       }
       refreshAll();
     } catch (err) {
-      notify(err instanceof Error ? err.message : '对账失败', true);
+      handleAuthError(err, '对账失败');
     }
   }
 
+  async function handleLedgerTenantFilterChange(tenantId: string) {
+    setLedgerTenantFilter(tenantId);
+    await refreshAll(tenantId);
+  }
+
   async function handleLoadMoreLedger() {
-    if (!hasMore || nextCursor === null) return;
+    if (!hasMore || nextCursor === null || loadingMore) return;
+    const epoch = ledgerEpochRef.current;
+    const tenantParam = ledgerTenantFilter ? `&tenantId=${encodeURIComponent(ledgerTenantFilter)}` : '';
     setLoadingMore(true);
     try {
       const res = await apiJson<CursorPage<UsageRecord>>(
-        `/api/ledger/usage/page?limit=25&cursorId=${nextCursor}`,
+        `/api/ledger/usage/page?limit=25&cursorId=${nextCursor}${tenantParam}`,
       );
+      if (epoch !== ledgerEpochRef.current) return;
       const page = res.data;
       setUsage((prev) => {
         const seen = new Set(prev.map((item) => item.id));
@@ -218,7 +243,7 @@ export function App() {
       setNextCursor(page.nextCursorId ?? null);
       setHasMore(Boolean(page.hasMore));
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to load older records', true);
+      handleAuthError(err, '加载更早记录失败');
     } finally {
       setLoadingMore(false);
     }
@@ -276,6 +301,8 @@ export function App() {
           <LedgerPage
             records={usage}
             tenants={tenants}
+            tenantFilter={ledgerTenantFilter}
+            onTenantFilterChange={handleLedgerTenantFilterChange}
             hasMore={hasMore}
             loadingMore={loadingMore}
             onLoadMore={handleLoadMoreLedger}

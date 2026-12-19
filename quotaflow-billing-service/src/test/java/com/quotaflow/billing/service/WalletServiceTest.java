@@ -61,7 +61,7 @@ class WalletServiceTest {
 
         when(quotaEngine.getBalanceOrNull(1L)).thenReturn(null, null);
         when(redissonClient.getLock(QuotaFlowConstants.REDIS_LOCK_BALANCE_PREFIX + "1")).thenReturn(rLock);
-        when(rLock.tryLock(5, 15, TimeUnit.SECONDS)).thenReturn(true);
+        when(rLock.tryLock(5, TimeUnit.SECONDS)).thenReturn(true);
         when(rLock.isHeldByCurrentThread()).thenReturn(true);
         when(walletRepository.findById(1L)).thenReturn(Optional.of(wallet));
 
@@ -79,10 +79,14 @@ class WalletServiceTest {
         wallet.setBalanceMicroUsd(15_000_000L);
         wallet.setTotalTopupMicroUsd(15_000_000L);
 
+        WalletTopupEntity existing = new WalletTopupEntity();
+        existing.setTenantId(1L);
+        existing.setTopupRef("dup-ref-1");
+
         when(redissonClient.getLock(QuotaFlowConstants.REDIS_LOCK_BALANCE_PREFIX + "1")).thenReturn(rLock);
-        when(rLock.tryLock(5, 15, TimeUnit.SECONDS)).thenReturn(true);
+        when(rLock.tryLock(5, TimeUnit.SECONDS)).thenReturn(true);
         when(rLock.isHeldByCurrentThread()).thenReturn(true);
-        when(topupRepository.findByTopupRef("dup-ref-1")).thenReturn(Optional.of(new WalletTopupEntity()));
+        when(topupRepository.findByTopupRef("dup-ref-1")).thenReturn(Optional.of(existing));
         when(walletRepository.findById(1L)).thenReturn(Optional.of(wallet));
         when(quotaEngine.getBalanceOrNull(1L)).thenReturn(15_000_000L);
 
@@ -95,6 +99,25 @@ class WalletServiceTest {
     }
 
     @Test
+    void topUpRejectsCrossTenantTopupRefCollisionWith409() throws Exception {
+        WalletTopupEntity otherTenantTopup = new WalletTopupEntity();
+        otherTenantTopup.setTenantId(99L);
+        otherTenantTopup.setTopupRef("shared-ref-1");
+
+        when(redissonClient.getLock(QuotaFlowConstants.REDIS_LOCK_BALANCE_PREFIX + "1")).thenReturn(rLock);
+        when(rLock.tryLock(5, TimeUnit.SECONDS)).thenReturn(true);
+        when(rLock.isHeldByCurrentThread()).thenReturn(true);
+        when(topupRepository.findByTopupRef("shared-ref-1")).thenReturn(Optional.of(otherTenantTopup));
+
+        com.quotaflow.common.api.QuotaFlowException ex = org.junit.jupiter.api.Assertions.assertThrows(
+                com.quotaflow.common.api.QuotaFlowException.class,
+                () -> walletService.topUp(1L, 5_000_000L, "shared-ref-1", "collision")
+        );
+        assertEquals(com.quotaflow.common.api.ErrorCode.DUPLICATE_REQUEST, ex.errorCode());
+        verify(rLock).unlock();
+    }
+
+    @Test
     void topUpIncrementsRedisAndPersistsWalletAndTopupRecord() throws Exception {
         TenantWalletEntity wallet = new TenantWalletEntity();
         wallet.setTenantId(1L);
@@ -102,7 +125,7 @@ class WalletServiceTest {
         wallet.setTotalTopupMicroUsd(10_000_000L);
 
         when(redissonClient.getLock(QuotaFlowConstants.REDIS_LOCK_BALANCE_PREFIX + "1")).thenReturn(rLock);
-        when(rLock.tryLock(5, 15, TimeUnit.SECONDS)).thenReturn(true);
+        when(rLock.tryLock(5, TimeUnit.SECONDS)).thenReturn(true);
         when(rLock.isHeldByCurrentThread()).thenReturn(true);
         when(topupRepository.findByTopupRef("topup-ref-new")).thenReturn(Optional.empty());
         when(walletRepository.findById(1L)).thenReturn(Optional.of(wallet));

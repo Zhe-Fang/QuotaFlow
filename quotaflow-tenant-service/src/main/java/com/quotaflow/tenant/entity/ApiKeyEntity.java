@@ -1,5 +1,6 @@
 package com.quotaflow.tenant.entity;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
@@ -26,6 +27,7 @@ public class ApiKeyEntity {
     @Column(name = "key_prefix", nullable = false, length = 32)
     private String keyPrefix;
 
+    @JsonIgnore
     @Column(name = "key_hash", nullable = false, unique = true, length = 64, columnDefinition = "CHAR(64)")
     private String keyHash;
 

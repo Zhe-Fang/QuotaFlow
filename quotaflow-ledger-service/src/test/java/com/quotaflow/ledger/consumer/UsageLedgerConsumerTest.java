@@ -103,4 +103,19 @@ class UsageLedgerConsumerTest {
 
         verify(channel).basicNack(10L, false, false);
     }
+
+    @Test
+    void routesNonDuplicateDataIntegrityTruncationToDlqInsteadOfSilentlyAcking() throws Exception {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq(QuotaFlowConstants.REDIS_LEDGER_DEDUP_PREFIX + "req-trunc"), eq("1"), any(Duration.class)))
+                .thenReturn(true);
+        when(ledgerRepository.save(any()))
+                .thenThrow(new DataIntegrityViolationException("Data truncation: Data too long for column 'model_name'"));
+
+        consumer.onUsageSettled(sampleEvent("req-trunc", 5_000_000L, 1_000_000L), channel, 11L);
+
+        verify(redisTemplate).delete(QuotaFlowConstants.REDIS_LEDGER_DEDUP_PREFIX + "req-trunc");
+        verify(channel).basicNack(11L, false, false);
+        verify(channel, never()).basicAck(11L, false);
+    }
 }

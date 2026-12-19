@@ -76,7 +76,7 @@ public class ChatCompletionProxyService {
             String idempotencyKey,
             ChatCompletionRequest request
     ) {
-        return executeChatCompletion(tenantId, apiKeyId, 60_000, alertThresholdMicroUsd, requestId, idempotencyKey, request);
+        return executeChatCompletion(tenantId, apiKeyId, 60_000, 0, alertThresholdMicroUsd, requestId, idempotencyKey, request);
     }
 
     public ProxyExecutionResult executeChatCompletion(
@@ -88,11 +88,27 @@ public class ChatCompletionProxyService {
             String idempotencyKey,
             ChatCompletionRequest request
     ) {
-        PreparedReservation prep = prepareReservation(tenantId, apiKeyId, tpmLimit, alertThresholdMicroUsd, requestId, idempotencyKey, request);
+        return executeChatCompletion(tenantId, apiKeyId, tpmLimit, 0, alertThresholdMicroUsd, requestId, idempotencyKey, request);
+    }
+
+    public ProxyExecutionResult executeChatCompletion(
+            Long tenantId,
+            Long apiKeyId,
+            int tpmLimit,
+            int gatewayEstimatedPromptTokens,
+            long alertThresholdMicroUsd,
+            String requestId,
+            String idempotencyKey,
+            ChatCompletionRequest request
+    ) {
+        PreparedReservation prep = prepareReservation(
+                tenantId, apiKeyId, tpmLimit, gatewayEstimatedPromptTokens, alertThresholdMicroUsd, requestId, idempotencyKey, request
+        );
+        ChatCompletionRequest effectiveRequest = enforceMaxTokens(request, prep.enforcedMaxTokens());
 
         UpstreamProxyClient.UpstreamCallResult upstreamResult;
         try {
-            upstreamResult = upstreamProxyClient.invokeWithFailover(prep.route().channels(), request, prep.requestId());
+            upstreamResult = upstreamProxyClient.invokeWithFailover(prep.route().channels(), effectiveRequest, prep.requestId());
         } catch (Exception ex) {
             rollbackOnFailure(prep, ex);
             throw ex;
@@ -125,13 +141,26 @@ public class ChatCompletionProxyService {
             String idempotencyKey,
             ChatCompletionRequest request
     ) {
-        return prepareReservation(tenantId, apiKeyId, 60_000, alertThresholdMicroUsd, requestId, idempotencyKey, request);
+        return prepareReservation(tenantId, apiKeyId, 60_000, 0, alertThresholdMicroUsd, requestId, idempotencyKey, request);
     }
 
     public PreparedReservation prepareReservation(
             Long tenantId,
             Long apiKeyId,
             int tpmLimit,
+            long alertThresholdMicroUsd,
+            String requestId,
+            String idempotencyKey,
+            ChatCompletionRequest request
+    ) {
+        return prepareReservation(tenantId, apiKeyId, tpmLimit, 0, alertThresholdMicroUsd, requestId, idempotencyKey, request);
+    }
+
+    public PreparedReservation prepareReservation(
+            Long tenantId,
+            Long apiKeyId,
+            int tpmLimit,
+            int gatewayEstimatedPromptTokens,
             long alertThresholdMicroUsd,
             String requestId,
             String idempotencyKey,
@@ -148,48 +177,64 @@ public class ChatCompletionProxyService {
                     "Duplicate request detected for Idempotency-Key: " + idempotencyKey);
         }
 
-        // Step 2: Fetch model pricing & prioritized channels via OpenFeign
-        ModelRouteInfo route = fetchModelRoute(request.model());
+        try {
+            // Step 2: Fetch model pricing & prioritized channels via OpenFeign
+            ModelRouteInfo route = fetchModelRoute(request.model());
 
-        // Step 3: Reserve conservative max cost atomically in Redis Lua
-        int estimatedPromptTokens = request.estimatePromptTokens();
-        int maxTokens = request.maxTokens() != null && request.maxTokens() > 0
-                ? request.maxTokens()
-                : route.defaultMaxTokens();
-        long reserveMicroUsd = MicroUsd.estimateReserveCost(
-                estimatedPromptTokens,
-                maxTokens,
-                route.inputPricePer1kMicroUsd(),
-                route.outputPricePer1kMicroUsd()
-        );
+            // Step 3: Reserve conservative max cost atomically in Redis Lua
+            int estimatedPromptTokens = request.estimatePromptTokens();
+            int maxTokens = request.effectiveMaxTokens() != null
+                    ? request.effectiveMaxTokens()
+                    : route.defaultMaxTokens();
+            long reserveMicroUsd = MicroUsd.estimateReserveCost(
+                    estimatedPromptTokens,
+                    maxTokens,
+                    route.inputPricePer1kMicroUsd(),
+                    route.outputPricePer1kMicroUsd()
+            );
 
-        RedisQuotaEngine.ReserveResult reserveResult = reserveWithHydration(tenantId, resolvedRequestId, reserveMicroUsd);
-        if (reserveResult.isInsufficientQuota()) {
-            if (billingMetrics != null) {
-                billingMetrics.recordQuotaRejected(route.modelName());
+            RedisQuotaEngine.ReserveResult reserveResult = reserveWithHydration(tenantId, resolvedRequestId, reserveMicroUsd);
+            if (reserveResult.isInsufficientQuota()) {
+                if (billingMetrics != null) {
+                    billingMetrics.recordQuotaRejected(route.modelName());
+                }
+                throw new QuotaFlowException(ErrorCode.INSUFFICIENT_QUOTA,
+                        "Insufficient balance: available=" + MicroUsd.formatUsd(reserveResult.balanceMicroUsd())
+                                + ", requiredReserve=" + MicroUsd.formatUsd(reserveMicroUsd));
             }
-            throw new QuotaFlowException(ErrorCode.INSUFFICIENT_QUOTA,
-                    "Insufficient balance: available=" + MicroUsd.formatUsd(reserveResult.balanceMicroUsd())
-                            + ", requiredReserve=" + MicroUsd.formatUsd(reserveMicroUsd));
-        }
-        if (!reserveResult.isSuccess()) {
-            throw new QuotaFlowException(ErrorCode.DUPLICATE_REQUEST,
-                    "Reservation rejected for requestId=" + resolvedRequestId + " (code=" + reserveResult.code() + ")");
-        }
+            if (!reserveResult.isSuccess()) {
+                throw new QuotaFlowException(ErrorCode.DUPLICATE_REQUEST,
+                        "Reservation rejected for requestId=" + resolvedRequestId + " (code=" + reserveResult.code() + ")");
+            }
 
-        // Step 4: Publish RabbitMQ delay rollback guard
-        eventPublisher.publishReserveDelayGuard(new ReserveTimeoutEvent(
-                resolvedRequestId,
-                tenantId,
-                apiKeyId,
-                route.modelName(),
-                reserveMicroUsd,
-                Instant.now()
-        ));
+            // Step 4: Publish RabbitMQ delay rollback guard
+            eventPublisher.publishReserveDelayGuard(new ReserveTimeoutEvent(
+                    resolvedRequestId,
+                    tenantId,
+                    apiKeyId,
+                    route.modelName(),
+                    reserveMicroUsd,
+                    Instant.now()
+            ));
 
-        return new PreparedReservation(
-                resolvedRequestId, tenantId, apiKeyId, tpmLimit, alertThresholdMicroUsd, route, reserveMicroUsd, startNanos
-        );
+            return new PreparedReservation(
+                    resolvedRequestId,
+                    tenantId,
+                    apiKeyId,
+                    tpmLimit,
+                    Math.max(0, gatewayEstimatedPromptTokens),
+                    alertThresholdMicroUsd,
+                    route,
+                    reserveMicroUsd,
+                    maxTokens,
+                    idempotencyKey,
+                    startNanos
+            );
+        } catch (RuntimeException ex) {
+            // Release idempotency key on pre-execution rejection (404/402/etc.) so legitimate retries are not locked out
+            quotaEngine.releaseIdempotencyKey(tenantId, idempotencyKey);
+            throw ex;
+        }
     }
 
     public StreamSettlementOutcome executeStreamingCompletion(
@@ -197,22 +242,14 @@ public class ChatCompletionProxyService {
             ChatCompletionRequest request,
             OutputStream outputStream
     ) {
+        ChatCompletionRequest effectiveRequest = enforceMaxTokens(request, prep.enforcedMaxTokens());
+        UpstreamProxyClient.StreamCallResult streamResult;
         try {
-            UpstreamProxyClient.StreamCallResult streamResult = upstreamProxyClient.streamWithFailover(
-                    prep.route().channels(), request, prep.requestId(), outputStream
+            streamResult = upstreamProxyClient.streamWithFailover(
+                    prep.route().channels(), effectiveRequest, prep.requestId(), outputStream
             );
-            SettleSummary settled = settleAndEnqueueOutbox(
-                    prep,
-                    streamResult.channelName(),
-                    streamResult.promptTokens(),
-                    streamResult.completionTokens(),
-                    streamResult.totalTokens(),
-                    "SUCCEEDED"
-            );
-            return new StreamSettlementOutcome(false, streamResult.channelName(), settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
         } catch (ClientDisconnectDuringStreamException disconnect) {
             // Anti-free-ride settlement: client closed SSE mid-stream after upstream consumed tokens.
-            // Settle actual consumed prompt + partial completion tokens and refund unused reserve.
             int partialTotal = disconnect.getPromptTokens() + disconnect.getPartialCompletionTokens();
             SettleSummary settled = settleAndEnqueueOutbox(
                     prep,
@@ -227,14 +264,53 @@ public class ChatCompletionProxyService {
                     prep.requestId(), disconnect.getChannelName(), disconnect.getChunksDelivered(),
                     settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
             return new StreamSettlementOutcome(true, disconnect.getChannelName(), settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
+        } catch (MidStreamUpstreamAbortException midAbort) {
+            // Upstream failed AFTER streaming chunks: settle delivered partial tokens instead of refunding 100% or splicing
+            int partialTotal = midAbort.getPromptTokens() + midAbort.getPartialCompletionTokens();
+            SettleSummary settled = settleAndEnqueueOutbox(
+                    prep,
+                    midAbort.getChannelName(),
+                    midAbort.getPromptTokens(),
+                    midAbort.getPartialCompletionTokens(),
+                    partialTotal,
+                    "PARTIAL"
+            );
+            log.warn("Upstream aborted mid-stream for requestId={}, channel={}, deliveredChunks={}, "
+                            + "settled partial cost={} microUSD, balanceAfter={}",
+                    prep.requestId(), midAbort.getChannelName(), midAbort.getChunksDelivered(),
+                    settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
+            return new StreamSettlementOutcome(true, midAbort.getChannelName(), settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
         } catch (Exception ex) {
             rollbackOnFailure(prep, ex);
             throw ex;
         }
+
+        // Stream already finished and flushed to client: NEVER rollback if settlement/outbox encounters a transient error
+        SettleSummary settled = settleAndEnqueueOutbox(
+                prep,
+                streamResult.channelName(),
+                streamResult.promptTokens(),
+                streamResult.completionTokens(),
+                streamResult.totalTokens(),
+                "SUCCEEDED"
+        );
+        return new StreamSettlementOutcome(false, streamResult.channelName(), settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
+    }
+
+    private ChatCompletionRequest enforceMaxTokens(ChatCompletionRequest request, int enforcedMaxTokens) {
+        if (request.effectiveMaxTokens() != null) {
+            return request;
+        }
+        return request.withMaxTokens(enforcedMaxTokens);
     }
 
     private void rollbackOnFailure(PreparedReservation prep, Exception ex) {
         RedisQuotaEngine.RollbackResult rollback = quotaEngine.rollback(prep.tenantId(), prep.requestId());
+        if (rollback.isBalanceMissing()) {
+            walletService.ensureBalanceHydrated(prep.tenantId());
+            rollback = quotaEngine.rollback(prep.tenantId(), prep.requestId());
+        }
+        quotaEngine.releaseIdempotencyKey(prep.tenantId(), prep.idempotencyKey());
         if (billingMetrics != null) {
             billingMetrics.recordUpstreamFailure(prep.route().modelName());
         }
@@ -259,8 +335,25 @@ public class ChatCompletionProxyService {
         RedisQuotaEngine.SettleResult settleResult = quotaEngine.settle(
                 prep.tenantId(), prep.requestId(), actualCostMicroUsd
         );
-        // Stage-2 TPM accounting: deduct actual completion_tokens from the shared Redis token bucket
-        quotaEngine.deductActualCompletionTokens(prep.apiKeyId(), prep.tpmLimit(), completionTokens);
+        if (settleResult.isBalanceMissing()) {
+            walletService.ensureBalanceHydrated(prep.tenantId());
+            settleResult = quotaEngine.settle(prep.tenantId(), prep.requestId(), actualCostMicroUsd);
+        }
+        if (!settleResult.settled()) {
+            log.warn("Settlement skipped duplicate/already-finalized reservation for requestId={}, code={}, skipping duplicate outbox",
+                    prep.requestId(), settleResult.code());
+            return new SettleSummary(actualCostMicroUsd, settleResult.balanceAfterMicroUsd());
+        }
+        if (settleResult.isLateCompensated()) {
+            log.warn("Late compensatory settlement applied after timeout rollback for requestId={}, actualCost={} microUSD, balanceAfter={}",
+                    prep.requestId(), actualCostMicroUsd, settleResult.balanceAfterMicroUsd());
+        }
+
+        // Stage-2 TPM accounting: deduct additional tokens not already deducted at Gateway admission
+        int additionalTpmTokens = prep.gatewayEstimatedPromptTokens() > 0
+                ? Math.max(0, totalTokens - prep.gatewayEstimatedPromptTokens())
+                : completionTokens;
+        quotaEngine.deductActualCompletionTokens(prep.apiKeyId(), prep.tpmLimit(), additionalTpmTokens);
 
         long latencyMs = (System.nanoTime() - prep.startNanos()) / 1_000_000L;
         if (billingMetrics != null) {
@@ -321,11 +414,28 @@ public class ChatCompletionProxyService {
             Long tenantId,
             Long apiKeyId,
             int tpmLimit,
+            int gatewayEstimatedPromptTokens,
             long alertThresholdMicroUsd,
             ModelRouteInfo route,
             long reserveMicroUsd,
+            int enforcedMaxTokens,
+            String idempotencyKey,
             long startNanos
-    ) {}
+    ) {
+        public PreparedReservation(
+                String requestId,
+                Long tenantId,
+                Long apiKeyId,
+                int tpmLimit,
+                long alertThresholdMicroUsd,
+                ModelRouteInfo route,
+                long reserveMicroUsd,
+                long startNanos
+        ) {
+            this(requestId, tenantId, apiKeyId, tpmLimit, 0, alertThresholdMicroUsd, route, reserveMicroUsd,
+                    route != null ? route.defaultMaxTokens() : 1024, null, startNanos);
+        }
+    }
 
     private record SettleSummary(long actualCostMicroUsd, long balanceAfterMicroUsd) {}
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Copy, Play } from 'lucide-react';
 import { ModelPricingEntity, formatChannelName, formatUsd } from '../api/client';
 
@@ -37,6 +37,14 @@ export function PlaygroundPage({ models, onNotify, onCompleted }: PlaygroundPage
   const [prompt, setPrompt] = useState('总结第四季度业务核心指标，并指出异常波动项。');
   const [snippetTab, setSnippetTab] = useState<'python' | 'curl'>('python');
   const [running, setRunning] = useState(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      // Abort any in-flight SSE stream when leaving Playground to avoid silent background billing
+      abortControllerRef.current?.abort();
+    };
+  }, []);
   const [output, setOutput] = useState('点击发送请求，实时查看 OpenAI 兼容返回内容与计费回执。');
   const [receipt, setReceipt] = useState<ReceiptState>({
     status: '-',
@@ -63,10 +71,15 @@ export function PlaygroundPage({ models, onNotify, onCompleted }: PlaygroundPage
       headers['Idempotency-Key'] = resolvedIdem;
     }
 
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     try {
       const res = await fetch('/v1/chat/completions', {
         method: 'POST',
         headers,
+        signal: controller.signal,
         body: JSON.stringify({
           model,
           messages: [{ role: 'user', content: resolvedPrompt }],
@@ -82,6 +95,31 @@ export function PlaygroundPage({ models, onNotify, onCompleted }: PlaygroundPage
         let buffer = '';
         let assembled = '';
         let usageSummary = '-';
+        let streamErrorMsg: string | null = null;
+
+        const processSseLine = (rawLine: string) => {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) return;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') return;
+          try {
+            const frame = JSON.parse(payload);
+            if (frame.error) {
+              streamErrorMsg = typeof frame.error === 'string' ? frame.error : frame.error.message || JSON.stringify(frame.error);
+              return;
+            }
+            const delta = frame.choices?.[0]?.delta?.content;
+            if (delta) {
+              assembled += delta;
+              setOutput(assembled);
+            }
+            if (frame.usage) {
+              usageSummary = `${frame.usage.prompt_tokens}/${frame.usage.completion_tokens} (${frame.usage.total_tokens})`;
+            }
+          } catch {
+            // ignore non-JSON SSE comments
+          }
+        };
 
         while (true) {
           const { done, value } = await reader.read();
@@ -90,31 +128,36 @@ export function PlaygroundPage({ models, onNotify, onCompleted }: PlaygroundPage
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
           for (const rawLine of lines) {
-            const line = rawLine.trim();
-            if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-            try {
-              const frame = JSON.parse(line.slice(6));
-              const delta = frame.choices?.[0]?.delta?.content;
-              if (delta) {
-                assembled += delta;
-                setOutput(assembled);
-              }
-              if (frame.usage) {
-                usageSummary = `${frame.usage.prompt_tokens}/${frame.usage.completion_tokens} (${frame.usage.total_tokens})`;
-              }
-            } catch {
-              // ignore non-JSON SSE comments
-            }
+            processSseLine(rawLine);
           }
         }
-        setReceipt({
-          status: `${res.status} SSE`,
-          channel: res.headers.get('X-QuotaFlow-Channel') || '流式直连',
-          tokens: usageSummary,
-          cost: '已实时结算',
-          balance: '同步中...',
-        });
-        onNotify('流式请求已完成');
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const rawLine of buffer.split('\n')) {
+            processSseLine(rawLine);
+          }
+        }
+
+        if (streamErrorMsg) {
+          setOutput(assembled ? `${assembled}\n\n[流式错误] ${streamErrorMsg}` : `[流式错误] ${streamErrorMsg}`);
+          setReceipt({
+            status: 'SSE Error',
+            channel: res.headers.get('X-QuotaFlow-Channel') || '流式直连',
+            tokens: usageSummary,
+            cost: '按实结算',
+            balance: '刷新后查看',
+          });
+          onNotify(`流式返回错误：${streamErrorMsg}`, true);
+        } else {
+          setReceipt({
+            status: `${res.status} SSE`,
+            channel: res.headers.get('X-QuotaFlow-Channel') || '流式直连',
+            tokens: usageSummary,
+            cost: '已实时结算',
+            balance: '刷新后查看',
+          });
+          onNotify('流式请求已完成');
+        }
         setTimeout(onCompleted, 450);
         return;
       }
@@ -136,6 +179,9 @@ export function PlaygroundPage({ models, onNotify, onCompleted }: PlaygroundPage
       onNotify(res.ok ? `调用成功（${formatChannelName(chHeader)}）` : `返回状态 HTTP ${res.status}`, !res.ok);
       setTimeout(onCompleted, 450);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Request failed';
       setOutput(msg);
       onNotify(msg, true);
@@ -154,26 +200,31 @@ export function PlaygroundPage({ models, onNotify, onCompleted }: PlaygroundPage
   async function runRateLimitBurst() {
     setRunning(true);
     const results: string[] = [];
-    for (let i = 1; i <= 6; i++) {
-      const res = await fetch('/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${PRESET_KEYS[1].value}`,
-        },
-        body: JSON.stringify({
-          model,
-          messages: [{ role: 'user', content: `Rate limit probe #${i}` }],
-          max_tokens: 32,
-        }),
-      });
-      results.push(`#${i}: HTTP ${res.status}`);
+    try {
+      for (let i = 1; i <= 6; i++) {
+        const res = await fetch('/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${PRESET_KEYS[1].value}`,
+          },
+          body: JSON.stringify({
+            model,
+            messages: [{ role: 'user', content: `Rate limit probe #${i}` }],
+            max_tokens: 32,
+          }),
+        });
+        results.push(`#${i}: HTTP ${res.status}`);
+      }
+      setOutput(`限流连发测试（5 次/分租户连续发送 6 次）：\n${results.join('\n')}`);
+      setReceipt({ status: '测试完成', channel: 'gateway', tokens: '-', cost: '-', balance: '-' });
+      onNotify('限流测试已完成');
+      setTimeout(onCompleted, 500);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '限流测试失败', true);
+    } finally {
+      setRunning(false);
     }
-    setOutput(`限流连发测试（5 次/分租户连续发送 6 次）：\n${results.join('\n')}`);
-    setReceipt({ status: '测试完成', channel: 'gateway', tokens: '-', cost: '-', balance: '-' });
-    onNotify('限流测试已完成');
-    setRunning(false);
-    setTimeout(onCompleted, 500);
   }
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8080';

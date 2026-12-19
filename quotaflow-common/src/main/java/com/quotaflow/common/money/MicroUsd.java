@@ -62,6 +62,8 @@ public final class MicroUsd {
         if (numerator == 0L) {
             return 0L;
         }
-        return (numerator + denominator - 1L) / denominator;
+        long q = numerator / denominator;
+        long r = numerator % denominator;
+        return r == 0L ? q : Math.addExact(q, 1L);
     }
 }

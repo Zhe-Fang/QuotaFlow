@@ -7,7 +7,9 @@ import com.quotaflow.billing.service.WalletService;
 import com.quotaflow.common.api.ApiResponse;
 import com.quotaflow.common.constant.QuotaFlowConstants;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.Size;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -113,8 +115,8 @@ public class BillingAdminController {
     }
 
     public record TopUpRequest(
-            @Min(1) long amountMicroUsd,
-            String topupRef,
-            String remark
+            @Min(1) @Max(1_000_000_000_000L) long amountMicroUsd,
+            @Size(max = 64) String topupRef,
+            @Size(max = 255) String remark
     ) {}
 }

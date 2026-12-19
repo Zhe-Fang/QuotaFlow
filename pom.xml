@@ -33,6 +33,7 @@
         <spring-cloud-alibaba.version>2025.0.0.0</spring-cloud-alibaba.version>
         <redisson.version>3.52.0</redisson.version>
         <jacoco.version>0.8.16</jacoco.version>
+        <argLine></argLine>
     </properties>
 
     <dependencyManagement>

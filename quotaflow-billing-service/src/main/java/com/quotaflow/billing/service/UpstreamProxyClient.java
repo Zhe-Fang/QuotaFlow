@@ -66,9 +66,15 @@ public class UpstreamProxyClient {
             ChatCompletionRequest request,
             String requestId
     ) {
-        List<UpstreamChannelInfo> candidates = selectCandidateChannels(channels, requestId);
+        List<UpstreamChannelInfo> enabled = requireEnabledChannels(channels);
         Exception lastError = null;
-        for (UpstreamChannelInfo channel : candidates) {
+        boolean triedAny = false;
+        // Lazily acquire permits in priority order so healthy primary does NOT consume backup's HALF_OPEN probe lease
+        for (UpstreamChannelInfo channel : enabled) {
+            if (!acquireChannelPermit(channel, requestId)) {
+                continue;
+            }
+            triedAny = true;
             try {
                 ChatCompletionResponse response = callSingleChannel(channel, request, requestId);
                 if (healthTracker != null) {
@@ -85,6 +91,10 @@ public class UpstreamProxyClient {
             }
         }
 
+        if (!triedAny) {
+            throw new QuotaFlowException(ErrorCode.UPSTREAM_UNAVAILABLE,
+                    "All upstream channels are currently circuit-broken (OPEN/HALF_OPEN probe in flight)");
+        }
         String detail = lastError == null ? "No channel succeeded" : lastError.getMessage();
         throw new QuotaFlowException(ErrorCode.UPSTREAM_UNAVAILABLE, "All upstream channels failed: " + detail);
     }
@@ -98,9 +108,14 @@ public class UpstreamProxyClient {
             String requestId,
             OutputStream outputStream
     ) {
-        List<UpstreamChannelInfo> candidates = selectCandidateChannels(channels, requestId);
+        List<UpstreamChannelInfo> enabled = requireEnabledChannels(channels);
         Exception lastError = null;
-        for (UpstreamChannelInfo channel : candidates) {
+        boolean triedAny = false;
+        for (UpstreamChannelInfo channel : enabled) {
+            if (!acquireChannelPermit(channel, requestId)) {
+                continue;
+            }
+            triedAny = true;
             try {
                 StreamCallResult result = channel.baseUrl().startsWith("mock://")
                         ? streamMockChannel(channel, request, requestId, outputStream)
@@ -115,20 +130,30 @@ public class UpstreamProxyClient {
                     healthTracker.recordSuccess(channel.channelId());
                 }
                 throw disconnect;
+            } catch (MidStreamUpstreamAbortException midAbort) {
+                // Chunks were already flushed to client: penalize failing upstream but NEVER splice a backup stream!
+                if (healthTracker != null) {
+                    healthTracker.recordFailure(channel.channelId(), channel.name());
+                }
+                throw midAbort;
             } catch (Exception ex) {
                 lastError = ex;
                 if (healthTracker != null) {
                     healthTracker.recordFailure(channel.channelId(), channel.name());
                 }
-                log.warn("Streaming upstream channel '{}' failed for requestId={}, trying fallback: {}",
+                log.warn("Streaming upstream channel '{}' failed before first byte for requestId={}, trying fallback: {}",
                         channel.name(), requestId, ex.getMessage());
             }
+        }
+        if (!triedAny) {
+            throw new QuotaFlowException(ErrorCode.UPSTREAM_UNAVAILABLE,
+                    "All streaming upstream channels are currently circuit-broken");
         }
         String detail = lastError == null ? "No streaming channel succeeded" : lastError.getMessage();
         throw new QuotaFlowException(ErrorCode.UPSTREAM_UNAVAILABLE, "All upstream channels failed: " + detail);
     }
 
-    private List<UpstreamChannelInfo> selectCandidateChannels(List<UpstreamChannelInfo> channels, String requestId) {
+    private List<UpstreamChannelInfo> requireEnabledChannels(List<UpstreamChannelInfo> channels) {
         if (channels == null || channels.isEmpty()) {
             throw new QuotaFlowException(ErrorCode.UPSTREAM_UNAVAILABLE, "No enabled upstream channels configured");
         }
@@ -136,23 +161,16 @@ public class UpstreamProxyClient {
         if (enabled.isEmpty()) {
             throw new QuotaFlowException(ErrorCode.UPSTREAM_UNAVAILABLE, "No enabled upstream channels configured");
         }
+        return enabled;
+    }
+
+    private boolean acquireChannelPermit(UpstreamChannelInfo ch, String requestId) {
         if (healthTracker == null) {
-            return enabled;
+            return true;
         }
-        List<UpstreamChannelInfo> permitted = new ArrayList<>();
-        List<UpstreamChannelInfo> rejected = new ArrayList<>();
-        for (UpstreamChannelInfo ch : enabled) {
-            ChannelHealthTracker.RoutePermit permit = healthTracker.tryAcquirePermit(ch.channelId(), requestId);
-            if (permit == ChannelHealthTracker.RoutePermit.ALLOW_CLOSED
-                    || permit == ChannelHealthTracker.RoutePermit.ALLOW_HALF_OPEN_PROBE) {
-                permitted.add(ch);
-            } else {
-                rejected.add(ch);
-            }
-        }
-        // Prefer permitted channels (CLOSED or single HALF_OPEN probe).
-        // If every channel is OPEN/probing simultaneously, allow last-resort fallback to prevent permanent deadlock.
-        return permitted.isEmpty() ? rejected : permitted;
+        ChannelHealthTracker.RoutePermit permit = healthTracker.tryAcquirePermit(ch.channelId(), requestId);
+        return permit == ChannelHealthTracker.RoutePermit.ALLOW_CLOSED
+                || permit == ChannelHealthTracker.RoutePermit.ALLOW_HALF_OPEN_PROBE;
     }
 
     private ChatCompletionResponse callSingleChannel(
@@ -297,11 +315,13 @@ public class UpstreamProxyClient {
 
         HttpResponse<java.io.InputStream> resp = sendStreamRequest(sharedHttpClient, endpoint, channel, payload, timeoutMs);
         if (resp.statusCode() == 400) {
-            // Some legacy OpenAI-compatible gateways reject stream_options; retry gracefully without it
+            // Close previous response stream before retrying without stream_options to prevent socket leaks
+            closeQuietly(resp.body());
             payload.remove("stream_options");
             resp = sendStreamRequest(sharedHttpClient, endpoint, channel, payload, timeoutMs);
         }
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            closeQuietly(resp.body());
             throw new IllegalStateException("Upstream SSE returned HTTP " + resp.statusCode());
         }
 
@@ -312,7 +332,23 @@ public class UpstreamProxyClient {
 
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(resp.body(), StandardCharsets.UTF_8))) {
             String line;
-            while ((line = reader.readLine()) != null) {
+            while (true) {
+                try {
+                    line = reader.readLine();
+                } catch (IOException upstreamIoEx) {
+                    if (chunksDelivered > 0) {
+                        int partialCompletion = completionTokens > 0
+                                ? completionTokens
+                                : Math.max(1, (streamedChars + 2) / 3);
+                        throw new MidStreamUpstreamAbortException(
+                                channel.name(), promptTokens, partialCompletion, streamedChars, chunksDelivered, upstreamIoEx
+                        );
+                    }
+                    throw upstreamIoEx;
+                }
+                if (line == null) {
+                    break;
+                }
                 try {
                     writeSseLine(outputStream, line + "\n");
                 } catch (IOException clientIoEx) {
@@ -323,22 +359,28 @@ public class UpstreamProxyClient {
                             channel.name(), promptTokens, partialCompletion, streamedChars, chunksDelivered, clientIoEx
                     );
                 }
-                if (line.startsWith("data: ") && !line.equals("data: [DONE]")) {
+                if (line.startsWith("data:") && !line.trim().equals("data: [DONE]") && !line.trim().equals("data:[DONE]")) {
                     chunksDelivered++;
                     try {
-                        JsonNode node = objectMapper.readTree(line.substring(6));
+                        String jsonPart = line.substring(line.indexOf(':') + 1).trim();
+                        JsonNode node = objectMapper.readTree(jsonPart);
                         JsonNode usage = node.path("usage");
                         if (!usage.isMissingNode() && !usage.isNull() && usage.has("total_tokens")) {
                             promptTokens = usage.path("prompt_tokens").asInt(promptTokens);
                             completionTokens = usage.path("completion_tokens").asInt(completionTokens);
                         }
-                        JsonNode deltaContent = node.path("choices").path(0).path("delta").path("content");
+                        JsonNode delta = node.path("choices").path(0).path("delta");
+                        JsonNode deltaContent = delta.path("content");
                         if (deltaContent.isTextual()) {
                             streamedChars += deltaContent.asText().length();
                         }
-                        JsonNode reasoningDelta = node.path("choices").path(0).path("delta").path("reasoning_content");
+                        JsonNode reasoningDelta = delta.path("reasoning_content");
                         if (reasoningDelta.isTextual()) {
                             streamedChars += reasoningDelta.asText().length();
+                        }
+                        JsonNode toolCallsDelta = delta.path("tool_calls");
+                        if (!toolCallsDelta.isMissingNode() && !toolCallsDelta.isNull()) {
+                            streamedChars += toolCallsDelta.toString().length();
                         }
                     } catch (Exception ignored) {
                         // Non-JSON comment or partial metadata frame
@@ -378,12 +420,19 @@ public class UpstreamProxyClient {
             throw new IllegalStateException("Upstream returned empty completion response");
         }
         if (response.usage() == null) {
-            // Graceful fallback for compatible upstreams that omit the usage block
+            // Graceful fallback for compatible upstreams that omit the usage block (includes content, reasoning, tool_calls)
             int estPrompt = request.estimatePromptTokens();
-            int contentChars = (response.choices() != null && !response.choices().isEmpty()
-                    && response.choices().get(0).message() != null
-                    && response.choices().get(0).message().content() != null)
-                    ? response.choices().get(0).message().content().length() : 0;
+            int contentChars = 0;
+            if (response.choices() != null && !response.choices().isEmpty() && response.choices().get(0).message() != null) {
+                ChatCompletionRequest.Message msg = response.choices().get(0).message();
+                contentChars += msg.contentAsText().length();
+                if (msg.reasoningContent() != null) {
+                    contentChars += msg.reasoningContent().length();
+                }
+                if (msg.toolCalls() != null) {
+                    contentChars += msg.toolCalls().toString().length();
+                }
+            }
             int estCompletion = Math.max(1, (contentChars + 2) / 3);
             return new ChatCompletionResponse(
                     response.id(),
@@ -395,6 +444,15 @@ public class UpstreamProxyClient {
             );
         }
         return response;
+    }
+
+    private void closeQuietly(java.io.InputStream is) {
+        if (is != null) {
+            try {
+                is.close();
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     private HttpResponse<java.io.InputStream> sendStreamRequest(
@@ -416,7 +474,7 @@ public class UpstreamProxyClient {
 
     private String extractLastPrompt(ChatCompletionRequest request) {
         return request.messages().stream()
-                .map(m -> m.content() == null ? "" : m.content())
+                .map(ChatCompletionRequest.Message::contentAsText)
                 .reduce((first, second) -> second)
                 .orElse("");
     }

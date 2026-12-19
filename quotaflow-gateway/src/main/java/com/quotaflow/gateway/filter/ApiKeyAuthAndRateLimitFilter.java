@@ -28,6 +28,7 @@ import reactor.core.publisher.Mono;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * Edge security & dual-dimension traffic filter:
@@ -39,6 +40,8 @@ import java.util.UUID;
  */
 @Component
 public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
+
+    private static final Pattern SAFE_REQUEST_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
 
     private final GatewayApiKeyVerifier keyVerifier;
     private final ReactiveRpmRateLimiter rpmRateLimiter;
@@ -81,9 +84,7 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
         String existingReqId = exchange.getRequest().getHeaders().getFirst(QuotaFlowConstants.HEADER_REQUEST_ID);
-        String requestId = (existingReqId == null || existingReqId.isBlank())
-                ? "req-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16)
-                : existingReqId.trim();
+        String requestId = sanitizeRequestId(existingReqId);
 
         // Ensure exactly ONE X-Request-Id header is written even if downstream services also set it
         exchange.getResponse().beforeCommit(() -> {
@@ -91,21 +92,32 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
             return Mono.empty();
         });
 
+        String rawPath = exchange.getRequest().getURI().getRawPath();
         String path = exchange.getRequest().getURI().getPath();
+        if (hasUnsafePathSyntax(rawPath) || hasUnsafePathSyntax(path)) {
+            return writeError(exchange, ErrorCode.BAD_REQUEST, "Malformed or unsafe request path", requestId);
+        }
+
         if (path.startsWith("/api/")) {
             String supplied = exchange.getRequest().getHeaders().getFirst(QuotaFlowConstants.HEADER_ADMIN_TOKEN);
             if (!isValidAdminToken(supplied)) {
                 return writeError(exchange, ErrorCode.UNAUTHORIZED, "Invalid or missing X-Admin-Token header", requestId);
             }
             ServerHttpRequest mutated = exchange.getRequest().mutate()
-                    .header(QuotaFlowConstants.HEADER_REQUEST_ID, requestId)
+                    .headers(headers -> {
+                        stripInternalHeaders(headers);
+                        headers.set(QuotaFlowConstants.HEADER_REQUEST_ID, requestId);
+                    })
                     .build();
             return chain.filter(exchange.mutate().request(mutated).build());
         }
 
         if (!path.startsWith("/v1/")) {
             ServerHttpRequest mutated = exchange.getRequest().mutate()
-                    .header(QuotaFlowConstants.HEADER_REQUEST_ID, requestId)
+                    .headers(headers -> {
+                        stripInternalHeaders(headers);
+                        headers.set(QuotaFlowConstants.HEADER_REQUEST_ID, requestId);
+                    })
                     .build();
             return chain.filter(exchange.mutate().request(mutated).build());
         }
@@ -118,13 +130,20 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
         return keyVerifier.verify(rawKey)
                 .flatMap(keyInfo -> {
                     if (!keyInfo.valid()) {
-                        ErrorCode code = "DISABLED".equalsIgnoreCase(keyInfo.status())
-                                ? ErrorCode.API_KEY_DISABLED
-                                : ErrorCode.API_KEY_INVALID;
+                        ErrorCode code;
+                        if ("SERVICE_UNAVAILABLE".equalsIgnoreCase(keyInfo.status())) {
+                            code = ErrorCode.SERVICE_UNAVAILABLE;
+                        } else if ("DISABLED".equalsIgnoreCase(keyInfo.status())) {
+                            code = ErrorCode.API_KEY_DISABLED;
+                        } else {
+                            code = ErrorCode.API_KEY_INVALID;
+                        }
                         return writeError(exchange, code, code.defaultMessage(), requestId);
                     }
 
-                    return rpmRateLimiter.check(keyInfo.keyId(), keyInfo.rpmLimit(), requestId)
+                    // Use a server-generated unique member so clients cannot bypass RPM by repeating X-Request-Id
+                    String rpmMember = UUID.randomUUID().toString();
+                    return rpmRateLimiter.check(keyInfo.keyId(), keyInfo.rpmLimit(), rpmMember)
                             .flatMap(rpmDecision -> {
                                 exchange.getResponse().getHeaders().set("X-RateLimit-Limit", String.valueOf(keyInfo.rpmLimit()));
                                 exchange.getResponse().getHeaders().set("X-RateLimit-Remaining", String.valueOf(rpmDecision.remaining()));
@@ -146,7 +165,7 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
                                         && path.startsWith("/v1/chat/completions");
 
                                 if (!enforceTpm) {
-                                    return forwardVerified(exchange, chain, keyInfo, requestId);
+                                    return forwardVerified(exchange, chain, keyInfo, requestId, 0);
                                 }
 
                                 int estimatedTokens = tpmRateLimiter.estimatePromptTokens(exchange.getRequest());
@@ -165,7 +184,7 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
                                                         requestId
                                                 );
                                             }
-                                            return forwardVerified(exchange, chain, keyInfo, requestId);
+                                            return forwardVerified(exchange, chain, keyInfo, requestId, estimatedTokens);
                                         });
                             });
                 });
@@ -175,25 +194,56 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
             ServerWebExchange exchange,
             GatewayFilterChain chain,
             ApiKeyVerifyResult keyInfo,
-            String requestId
+            String requestId,
+            int estimatedPromptTokens
     ) {
         // Strip spoofable identity headers before injecting verified tenant metadata
         ServerHttpRequest downstreamReq = exchange.getRequest().mutate()
                 .headers(headers -> {
-                    headers.remove(QuotaFlowConstants.HEADER_TENANT_ID);
-                    headers.remove(QuotaFlowConstants.HEADER_API_KEY_ID);
-                    headers.remove(QuotaFlowConstants.HEADER_RPM_LIMIT);
-                    headers.remove(QuotaFlowConstants.HEADER_TPM_LIMIT);
-                    headers.remove(QuotaFlowConstants.HEADER_ALERT_THRESHOLD);
+                    stripInternalHeaders(headers);
                     headers.set(QuotaFlowConstants.HEADER_REQUEST_ID, requestId);
                     headers.set(QuotaFlowConstants.HEADER_TENANT_ID, String.valueOf(keyInfo.tenantId()));
                     headers.set(QuotaFlowConstants.HEADER_API_KEY_ID, String.valueOf(keyInfo.keyId()));
                     headers.set(QuotaFlowConstants.HEADER_RPM_LIMIT, String.valueOf(keyInfo.rpmLimit()));
                     headers.set(QuotaFlowConstants.HEADER_TPM_LIMIT, String.valueOf(keyInfo.tpmLimit()));
+                    headers.set(QuotaFlowConstants.HEADER_ESTIMATED_PROMPT_TOKENS, String.valueOf(Math.max(0, estimatedPromptTokens)));
                     headers.set(QuotaFlowConstants.HEADER_ALERT_THRESHOLD, String.valueOf(keyInfo.alertThresholdMicroUsd()));
                 })
                 .build();
         return chain.filter(exchange.mutate().request(downstreamReq).build());
+    }
+
+    private void stripInternalHeaders(HttpHeaders headers) {
+        headers.remove(QuotaFlowConstants.HEADER_TENANT_ID);
+        headers.remove(QuotaFlowConstants.HEADER_API_KEY_ID);
+        headers.remove(QuotaFlowConstants.HEADER_RPM_LIMIT);
+        headers.remove(QuotaFlowConstants.HEADER_TPM_LIMIT);
+        headers.remove(QuotaFlowConstants.HEADER_ESTIMATED_PROMPT_TOKENS);
+        headers.remove(QuotaFlowConstants.HEADER_ALERT_THRESHOLD);
+    }
+
+    private String sanitizeRequestId(String existingReqId) {
+        if (existingReqId != null) {
+            String trimmed = existingReqId.trim();
+            if (SAFE_REQUEST_ID_PATTERN.matcher(trimmed).matches()) {
+                return trimmed;
+            }
+        }
+        return "req-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+    }
+
+    private boolean hasUnsafePathSyntax(String path) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        String lower = path.toLowerCase();
+        return lower.contains(";")
+                || lower.contains("..")
+                || lower.contains("\\")
+                || lower.contains("%2e")
+                || lower.contains("%2f")
+                || lower.contains("%3b")
+                || lower.contains("%5c");
     }
 
     private void recordRateLimitRejected(String dimension) {

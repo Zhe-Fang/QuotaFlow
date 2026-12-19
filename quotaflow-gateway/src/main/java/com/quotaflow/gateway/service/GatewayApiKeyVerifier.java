@@ -152,10 +152,14 @@ public class GatewayApiKeyVerifier {
                 .bodyValue(Map.of("rawApiKey", rawApiKey))
                 .retrieve()
                 .bodyToMono(ApiKeyVerifyResult.class)
-                .doOnNext(result -> l1Cache.put(keyHash, result))
+                .doOnNext(result -> {
+                    if (result != null && !"SERVICE_UNAVAILABLE".equalsIgnoreCase(result.status())) {
+                        l1Cache.put(keyHash, result);
+                    }
+                })
                 .onErrorResume(err -> {
-                    log.error("Failed to verify API key against tenant-service: {}", err.getMessage());
-                    return Mono.just(ApiKeyVerifyResult.invalid());
+                    log.error("Failed to verify API key against tenant-service (transient): {}", err.getMessage());
+                    return Mono.just(ApiKeyVerifyResult.unavailable());
                 });
     }
 

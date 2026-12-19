@@ -22,11 +22,14 @@ import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import java.util.Set;
+import java.util.Locale;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
@@ -123,7 +126,10 @@ public class TenantManagementService {
             throw new QuotaFlowException(ErrorCode.MODEL_NOT_FOUND, "Model name must not be blank");
         }
         String normalized = modelName.trim();
-        String cacheKey = QuotaFlowConstants.REDIS_MODEL_ROUTE_CACHE + normalized;
+        if (normalized.length() > 128) {
+            throw new QuotaFlowException(ErrorCode.MODEL_NOT_FOUND, "Model name too long");
+        }
+        String cacheKey = modelCacheKey(normalized);
 
         String cached = safeRedisGet(cacheKey);
         if (QuotaFlowConstants.REDIS_NULL_SENTINEL.equals(cached)) {
@@ -209,9 +215,11 @@ public class TenantManagementService {
         entity.setStatus("ACTIVE");
         ApiKeyEntity saved = apiKeyRepository.save(entity);
 
-        // Evict any negative cache entry in Redis L2 and broadcast to Gateway L1 Caffeine caches
-        safeRedisDelete(QuotaFlowConstants.REDIS_API_KEY_CACHE + keyHash);
-        publishApiKeyInvalidation(keyHash);
+        // Evict negative cache and broadcast invalidation ONLY after DB transaction commits (prevents stale refill race)
+        runAfterCommit(() -> {
+            safeRedisDelete(QuotaFlowConstants.REDIS_API_KEY_CACHE + keyHash);
+            publishApiKeyInvalidation(keyHash);
+        });
         return new CreatedApiKeyView(saved.getId(), saved.getTenantId(), saved.getKeyName(),
                 saved.getKeyPrefix(), rawKey, saved.getRpmLimit(), saved.getTpmLimit(), saved.getStatus());
     }
@@ -222,9 +230,12 @@ public class TenantManagementService {
                 .orElseThrow(() -> new QuotaFlowException(ErrorCode.API_KEY_INVALID, "API key not found: " + keyId));
         entity.setStatus("DISABLED");
         ApiKeyEntity saved = apiKeyRepository.save(entity);
-        // Update DB first, then delete Redis L2 cache and broadcast Pub/Sub eviction to all Gateway L1 caches
-        safeRedisDelete(QuotaFlowConstants.REDIS_API_KEY_CACHE + saved.getKeyHash());
-        publishApiKeyInvalidation(saved.getKeyHash());
+        // Evict Redis L2 and broadcast Gateway L1 invalidation strictly after DB commit
+        String keyHash = saved.getKeyHash();
+        runAfterCommit(() -> {
+            safeRedisDelete(QuotaFlowConstants.REDIS_API_KEY_CACHE + keyHash);
+            publishApiKeyInvalidation(keyHash);
+        });
         return saved;
     }
 
@@ -251,7 +262,8 @@ public class TenantManagementService {
         entity.setEnabled(true);
         entity.setUpdatedAt(Instant.now());
         ModelPricingEntity saved = modelPricingRepository.save(entity);
-        safeRedisDelete(QuotaFlowConstants.REDIS_MODEL_ROUTE_CACHE + saved.getModelName());
+        String cacheKey = modelCacheKey(saved.getModelName());
+        runAfterCommit(() -> safeRedisDelete(cacheKey));
         return saved;
     }
 
@@ -261,25 +273,32 @@ public class TenantManagementService {
 
     @Transactional
     public UpstreamChannelEntity createChannel(String name, String baseUrl, String apiKey, int priority, int timeoutMs) {
+        String trimmedUrl = validateChannelBaseUrl(baseUrl);
+        int validatedTimeoutMs = validateTimeoutMs(timeoutMs);
         UpstreamChannelEntity entity = new UpstreamChannelEntity();
         entity.setName(name.trim());
-        entity.setBaseUrl(baseUrl.trim());
+        entity.setBaseUrl(trimmedUrl);
         entity.setApiKey(apiKey == null ? "" : apiKey.trim());
         entity.setPriority(priority);
-        entity.setTimeoutMs(timeoutMs > 0 ? timeoutMs : 8000);
+        entity.setTimeoutMs(validatedTimeoutMs);
         entity.setEnabled(true);
         UpstreamChannelEntity saved = upstreamChannelRepository.save(entity);
-        evictAllModelRouteCaches();
+        runAfterCommit(this::evictAllModelRouteCaches);
         return saved;
     }
 
     @Transactional
     public UpstreamChannelEntity toggleChannel(Long channelId) {
+        return toggleChannel(channelId, null);
+    }
+
+    @Transactional
+    public UpstreamChannelEntity toggleChannel(Long channelId, Boolean explicitEnabled) {
         UpstreamChannelEntity entity = upstreamChannelRepository.findById(channelId)
                 .orElseThrow(() -> new QuotaFlowException(ErrorCode.BAD_REQUEST, "Channel not found: " + channelId));
-        entity.setEnabled(!entity.isEnabled());
+        entity.setEnabled(explicitEnabled != null ? explicitEnabled : !entity.isEnabled());
         UpstreamChannelEntity saved = upstreamChannelRepository.save(entity);
-        evictAllModelRouteCaches();
+        runAfterCommit(this::evictAllModelRouteCaches);
         return saved;
     }
 
@@ -294,9 +313,10 @@ public class TenantManagementService {
 
     private void evictAllModelRouteCaches() {
         try {
-            // Avoid O(N) blocking Redis KEYS * command: compute exact cache keys from model_pricing catalog
+            // Avoid O(N) blocking Redis KEYS * command: compute exact normalized cache keys from model_pricing catalog
             List<String> exactKeys = modelPricingRepository.findAll().stream()
-                    .map(m -> QuotaFlowConstants.REDIS_MODEL_ROUTE_CACHE + m.getModelName())
+                    .map(m -> modelCacheKey(m.getModelName()))
+                    .distinct()
                     .toList();
             if (!exactKeys.isEmpty()) {
                 redisTemplate.delete(exactKeys);
@@ -304,6 +324,61 @@ public class TenantManagementService {
         } catch (Exception e) {
             log.warn("Failed to evict model route caches: {}", e.getMessage());
         }
+    }
+
+    private String modelCacheKey(String modelName) {
+        return QuotaFlowConstants.REDIS_MODEL_ROUTE_CACHE + modelName.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private void runAfterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
+    }
+
+    private String validateChannelBaseUrl(String rawBaseUrl) {
+        if (rawBaseUrl == null || rawBaseUrl.isBlank()) {
+            throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Channel baseUrl must not be blank");
+        }
+        String trimmed = rawBaseUrl.trim();
+        if (trimmed.startsWith("mock://")) {
+            return trimmed;
+        }
+        URI uri;
+        try {
+            uri = URI.create(trimmed);
+        } catch (IllegalArgumentException e) {
+            throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Invalid channel baseUrl: " + trimmed);
+        }
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) {
+            throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Channel baseUrl must use http://, https://, or mock://");
+        }
+        String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+        if (host.isEmpty()
+                || host.startsWith("169.254.")
+                || "metadata.google.internal".equals(host)
+                || host.startsWith("quotaflow-")) {
+            throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Blocked restricted or internal host in channel baseUrl: " + host);
+        }
+        return trimmed;
+    }
+
+    private int validateTimeoutMs(int timeoutMs) {
+        if (timeoutMs <= 0) {
+            return 8000;
+        }
+        if (timeoutMs < 500 || timeoutMs > 120_000) {
+            throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Channel timeoutMs must be between 500 and 120000 ms");
+        }
+        return timeoutMs;
     }
 
     private Duration ttlWithJitter(Duration base) {

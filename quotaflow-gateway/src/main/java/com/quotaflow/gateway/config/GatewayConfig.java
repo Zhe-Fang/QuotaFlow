@@ -12,10 +12,15 @@ import org.springframework.data.redis.connection.ReactiveRedisConnectionFactory;
 import org.springframework.data.redis.listener.ChannelTopic;
 import org.springframework.data.redis.listener.ReactiveRedisMessageListenerContainer;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.server.RouterFunction;
 import org.springframework.web.reactive.function.server.RouterFunctions;
 import org.springframework.web.reactive.function.server.ServerResponse;
+import reactor.netty.http.client.HttpClient;
+import reactor.util.retry.Retry;
+
+import java.time.Duration;
 
 import static org.springframework.web.reactive.function.server.RequestPredicates.GET;
 
@@ -27,7 +32,10 @@ public class GatewayConfig {
     @Bean
     @LoadBalanced
     public WebClient.Builder loadBalancedWebClientBuilder() {
-        return WebClient.builder();
+        HttpClient httpClient = HttpClient.create()
+                .responseTimeout(Duration.ofSeconds(5));
+        return WebClient.builder()
+                .clientConnector(new ReactorClientHttpConnector(httpClient));
     }
 
     @Bean
@@ -51,7 +59,9 @@ public class GatewayConfig {
         ReactiveRedisMessageListenerContainer container = new ReactiveRedisMessageListenerContainer(connectionFactory);
         container.receive(ChannelTopic.of(QuotaFlowConstants.REDIS_API_KEY_INVALIDATE_CHANNEL))
                 .doOnNext(msg -> keyVerifier.evictLocal(msg.getMessage()))
-                .doOnError(err -> log.warn("Redis Pub/Sub invalidation listener error: {}", err.getMessage()))
+                .doOnError(err -> log.warn("Redis Pub/Sub invalidation listener error, scheduling reconnect: {}", err.getMessage()))
+                .retryWhen(Retry.backoff(Long.MAX_VALUE, Duration.ofSeconds(1))
+                        .maxBackoff(Duration.ofSeconds(30)))
                 .subscribe();
         return container;
     }

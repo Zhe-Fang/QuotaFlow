@@ -106,26 +106,21 @@ class GatewayCacheAndTpmUnitTest {
     }
 
     @Test
-    void tpmEstimatorHandlesExplicitHeaderContentLengthFloorCeilingAndChunkedFallback() {
+    void tpmEstimatorIgnoresSpoofedHeaderAndUsesContentLengthFloorCeilingAndChunkedFallback() {
         ReactiveTpmRateLimiter tpmLimiter = new ReactiveTpmRateLimiter(redisTemplate);
 
-        // Explicit X-Estimated-Tokens override
-        MockServerHttpRequest explicit = MockServerHttpRequest.post("/v1/chat/completions")
-                .header(QuotaFlowConstants.HEADER_ESTIMATED_TOKENS, "2500")
-                .build();
-        assertEquals(2500, tpmLimiter.estimatePromptTokens(explicit));
-
-        // Explicit clamped to MAX (200_000)
-        MockServerHttpRequest huge = MockServerHttpRequest.post("/v1/chat/completions")
-                .header(QuotaFlowConstants.HEADER_ESTIMATED_TOKENS, "9999999")
-                .build();
-        assertEquals(200_000, tpmLimiter.estimatePromptTokens(huge));
-
-        // Content-Length zero-copy estimation (3000 bytes -> 1000 tokens)
-        MockServerHttpRequest byLen = MockServerHttpRequest.post("/v1/chat/completions")
+        // Spoofed X-Estimated-Tokens: 1 MUST be ignored (anti-bypass); falls back to Content-Length
+        MockServerHttpRequest spoofed = MockServerHttpRequest.post("/v1/chat/completions")
+                .header(QuotaFlowConstants.HEADER_ESTIMATED_TOKENS, "1")
                 .header("Content-Length", "3000")
                 .build();
-        assertEquals(1000, tpmLimiter.estimatePromptTokens(byLen));
+        assertEquals(1000, tpmLimiter.estimatePromptTokens(spoofed));
+
+        // Huge Content-Length clamped to MAX (200_000)
+        MockServerHttpRequest huge = MockServerHttpRequest.post("/v1/chat/completions")
+                .header("Content-Length", "9000000")
+                .build();
+        assertEquals(200_000, tpmLimiter.estimatePromptTokens(huge));
 
         // Tiny Content-Length clamped to floor 32
         MockServerHttpRequest tiny = MockServerHttpRequest.post("/v1/chat/completions")
@@ -133,8 +128,8 @@ class GatewayCacheAndTpmUnitTest {
                 .build();
         assertEquals(32, tpmLimiter.estimatePromptTokens(tiny));
 
-        // Missing Content-Length (chunked) falls back to 64
+        // Missing Content-Length (chunked) falls back to 256
         MockServerHttpRequest chunked = MockServerHttpRequest.post("/v1/chat/completions").build();
-        assertEquals(64, tpmLimiter.estimatePromptTokens(chunked));
+        assertEquals(256, tpmLimiter.estimatePromptTokens(chunked));
     }
 }

@@ -9,6 +9,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
@@ -27,6 +28,11 @@ public class InternalTenantController {
     @PostMapping("/apikeys/verify")
     public ApiKeyVerifyResult verifyApiKey(@RequestBody VerifyKeyRequest request) {
         return tenantManagementService.verifyApiKey(request == null ? null : request.rawApiKey());
+    }
+
+    @GetMapping("/models/route")
+    public ModelRouteInfo getModelRouteByQuery(@RequestParam("modelName") String modelName) {
+        return tenantManagementService.getModelRoute(modelName);
     }
 
     @GetMapping("/models/{modelName}/route")

@@ -28,7 +28,8 @@ public class BillingOutboxRelayService {
 
     private static final Logger log = LoggerFactory.getLogger(BillingOutboxRelayService.class);
     private static final int MAX_RETRIES = 10;
-    private static final int CLAIM_BATCH_SIZE = 50;
+    // Keep batch * confirmTimeout (20 * 5s = 100s) strictly below default processingLeaseSeconds (120s)
+    private static final int CLAIM_BATCH_SIZE = 20;
 
     private final BillingOutboxRepository outboxRepository;
     private final BillingEventPublisher eventPublisher;
@@ -41,7 +42,7 @@ public class BillingOutboxRelayService {
             BillingEventPublisher eventPublisher,
             ObjectMapper objectMapper
     ) {
-        this(outboxRepository, eventPublisher, objectMapper, null, 30L);
+        this(outboxRepository, eventPublisher, objectMapper, null, 120L);
     }
 
     @Autowired
@@ -50,7 +51,7 @@ public class BillingOutboxRelayService {
             BillingEventPublisher eventPublisher,
             ObjectMapper objectMapper,
             TransactionTemplate transactionTemplate,
-            @Value("${quotaflow.outbox.processing-lease-seconds:30}") long processingLeaseSeconds
+            @Value("${quotaflow.outbox.processing-lease-seconds:120}") long processingLeaseSeconds
     ) {
         this.outboxRepository = outboxRepository;
         this.eventPublisher = eventPublisher;
@@ -75,7 +76,8 @@ public class BillingOutboxRelayService {
         } catch (Exception ex) {
             log.error("Failed to persist billing_outbox row for requestId={}, falling back to direct publish: {}",
                     event.requestId(), ex.getMessage());
-            eventPublisher.publishUsageSettledOrThrow(event);
+            // Best-effort direct publish; NEVER throw back to the already-settled HTTP request
+            eventPublisher.publishUsageSettled(event);
             return;
         }
 
@@ -139,10 +141,19 @@ public class BillingOutboxRelayService {
     private void tryPublishRow(BillingOutboxEntity row, UsageSettledEvent event) {
         try {
             eventPublisher.publishUsageSettledOrThrow(event);
-            row.setStatus("SENT");
-            row.setLastError("");
-            row.setUpdatedAt(Instant.now());
-            outboxRepository.save(row);
+            Instant now = Instant.now();
+            if (transactionTemplate != null && row.getId() != null) {
+                int updated = outboxRepository.markSentIfProcessing(row.getId(), now);
+                if (updated == 0) {
+                    log.info("Outbox row id={} (requestId={}) was already finalized by another pod",
+                            row.getId(), row.getRequestId());
+                }
+            } else {
+                row.setStatus("SENT");
+                row.setLastError("");
+                row.setUpdatedAt(now);
+                outboxRepository.save(row);
+            }
         } catch (Exception ex) {
             markFailure(row, ex.getMessage());
         }
@@ -150,23 +161,39 @@ public class BillingOutboxRelayService {
 
     private void markFailure(BillingOutboxEntity row, String errorMsg) {
         int nextRetry = row.getRetryCount() + 1;
-        row.setRetryCount(nextRetry);
         String truncated = errorMsg == null ? "Unknown publish error"
                 : errorMsg.substring(0, Math.min(250, errorMsg.length()));
-        row.setLastError(truncated);
-        row.setUpdatedAt(Instant.now());
+        Instant now = Instant.now();
+        String newStatus;
+        Instant nextRetryAt;
         if (nextRetry >= MAX_RETRIES) {
-            row.setStatus("FAILED");
+            newStatus = "FAILED";
+            nextRetryAt = now;
             log.error("Outbox row requestId={} exhausted {} retries and marked FAILED: {}",
                     row.getRequestId(), MAX_RETRIES, truncated);
         } else {
-            row.setStatus("PENDING");
+            newStatus = "PENDING";
             long backoffSec = Math.min(300L, 5L * (1L << Math.min(6, nextRetry - 1)));
-            row.setNextRetryAt(Instant.now().plusSeconds(backoffSec));
+            nextRetryAt = now.plusSeconds(backoffSec);
             log.warn("Outbox publish failed for requestId={} (retry {}/{} in {}s): {}",
                     row.getRequestId(), nextRetry, MAX_RETRIES, backoffSec, truncated);
         }
-        outboxRepository.save(row);
+        if (transactionTemplate != null && row.getId() != null) {
+            // Conditional update prevents a slow/expired lease holder from overwriting an already-SENT row
+            int updated = outboxRepository.markFailureIfProcessing(
+                    row.getId(), newStatus, nextRetry, nextRetryAt, truncated, now
+            );
+            if (updated == 0) {
+                log.info("Skipped stale failure overwrite for outbox row id={} (already finalized by sibling pod)", row.getId());
+            }
+        } else {
+            row.setRetryCount(nextRetry);
+            row.setLastError(truncated);
+            row.setUpdatedAt(now);
+            row.setStatus(newStatus);
+            row.setNextRetryAt(nextRetryAt);
+            outboxRepository.save(row);
+        }
     }
 
     public record OutboxStats(long pending, long processing, long sent, long failed) {}

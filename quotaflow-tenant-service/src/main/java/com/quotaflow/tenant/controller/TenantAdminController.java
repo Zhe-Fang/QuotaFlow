@@ -8,9 +8,11 @@ import com.quotaflow.tenant.entity.TenantEntity;
 import com.quotaflow.tenant.entity.UpstreamChannelEntity;
 import com.quotaflow.tenant.service.TenantManagementService;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -127,35 +129,36 @@ public class TenantAdminController {
     @PostMapping("/channels/{channelId}/toggle")
     public ApiResponse<UpstreamChannelEntity> toggleChannel(
             @PathVariable Long channelId,
+            @RequestParam(required = false) Boolean enabled,
             @RequestHeader(value = QuotaFlowConstants.HEADER_REQUEST_ID, required = false) String requestId
     ) {
-        return ApiResponse.ok(service.toggleChannel(channelId), requestId);
+        return ApiResponse.ok(service.toggleChannel(channelId, enabled), requestId);
     }
 
     public record CreateTenantRequest(
-            @NotBlank String name,
-            @Min(0) long alertThresholdMicroUsd
+            @NotBlank @Size(max = 64) String name,
+            @Min(0) @Max(1_000_000_000_000L) long alertThresholdMicroUsd
     ) {}
 
     public record CreateKeyRequest(
             @NotNull Long tenantId,
-            @NotBlank String keyName,
-            @Min(1) int rpmLimit,
-            @Min(100) Integer tpmLimit
+            @NotBlank @Size(max = 64) String keyName,
+            @Min(1) @Max(1_000_000) int rpmLimit,
+            @Min(100) @Max(100_000_000) Integer tpmLimit
     ) {}
 
     public record UpsertModelRequest(
-            @NotBlank String modelName,
-            @Min(0) long inputPricePer1kMicroUsd,
-            @Min(0) long outputPricePer1kMicroUsd,
-            @Min(1) int defaultMaxTokens
+            @NotBlank @Size(max = 128) String modelName,
+            @Min(0) @Max(1_000_000_000L) long inputPricePer1kMicroUsd,
+            @Min(0) @Max(1_000_000_000L) long outputPricePer1kMicroUsd,
+            @Min(1) @Max(1_000_000) int defaultMaxTokens
     ) {}
 
     public record CreateChannelRequest(
-            @NotBlank String name,
-            @NotBlank String baseUrl,
-            String apiKey,
-            int priority,
-            int timeoutMs
+            @NotBlank @Size(max = 64) String name,
+            @NotBlank @Size(max = 255) String baseUrl,
+            @Size(max = 255) String apiKey,
+            @Min(0) @Max(1000) int priority,
+            @Min(0) @Max(120_000) int timeoutMs
     ) {}
 }

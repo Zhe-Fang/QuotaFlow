@@ -62,12 +62,17 @@ def call_chat_stream(prompt: str, model: str = "gpt-6.1-sol"):
     with urllib.request.urlopen(req, timeout=15) as resp:
         for raw_line in resp:
             line = raw_line.decode("utf-8").strip()
-            if line.startswith("data: ") and line != "data: [DONE]":
-                frame = json.loads(line[6:])
-                delta = frame["choices"][0].get("delta", {}).get("content")
-                if delta:
-                    chunks.append(delta)
-                if "usage" in frame:
+            if line.startswith("data:"):
+                payload_str = line[5:].strip()
+                if not payload_str or payload_str == "[DONE]":
+                    continue
+                frame = json.loads(payload_str)
+                choices = frame.get("choices") or []
+                if choices:
+                    delta = choices[0].get("delta", {}).get("content")
+                    if delta:
+                        chunks.append(delta)
+                if frame.get("usage") is not None:
                     print("SSE Final Usage:", frame["usage"])
     print("SSE Reassembled Reply:", "".join(chunks))
 

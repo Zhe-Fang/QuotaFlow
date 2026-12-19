@@ -1,5 +1,7 @@
 package com.quotaflow.tenant.entity;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
@@ -23,6 +25,7 @@ public class UpstreamChannelEntity {
     @Column(name = "base_url", nullable = false, length = 255)
     private String baseUrl;
 
+    @JsonIgnore
     @Column(name = "api_key", nullable = false, length = 255)
     private String apiKey = "";
 
@@ -46,6 +49,11 @@ public class UpstreamChannelEntity {
     public void setBaseUrl(String baseUrl) { this.baseUrl = baseUrl; }
     public String getApiKey() { return apiKey; }
     public void setApiKey(String apiKey) { this.apiKey = apiKey; }
+
+    @JsonProperty("apiKeyConfigured")
+    public boolean isApiKeyConfigured() {
+        return apiKey != null && !apiKey.isBlank();
+    }
     public int getPriority() { return priority; }
     public void setPriority(int priority) { this.priority = priority; }
     public int getTimeoutMs() { return timeoutMs; }

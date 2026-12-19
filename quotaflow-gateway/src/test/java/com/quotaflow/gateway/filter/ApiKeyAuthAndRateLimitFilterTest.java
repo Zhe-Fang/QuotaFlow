@@ -161,4 +161,67 @@ class ApiKeyAuthAndRateLimitFilterTest {
         assertEquals("10", exchange.getResponse().getHeaders().getFirst("Retry-After"));
         verify(chain, never()).filter(any());
     }
+
+    @Test
+    void blocksMatrixParamAndPathTraversalBypassAttemptsWith400() {
+        MockServerWebExchange matrixExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/api;v=1/tenant/channels").build()
+        );
+        StepVerifier.create(filter.filter(matrixExchange, chain)).verifyComplete();
+        assertEquals(400, matrixExchange.getResponse().getStatusCode().value());
+
+        MockServerWebExchange traversalExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/v1/x/../../api/billing/wallets/1/topup").build()
+        );
+        StepVerifier.create(filter.filter(traversalExchange, chain)).verifyComplete();
+        assertEquals(400, traversalExchange.getResponse().getStatusCode().value());
+        verify(chain, never()).filter(any());
+    }
+
+    @Test
+    void usesDistinctServerGeneratedRpmMemberEvenWhenClientRepeatsRequestId() {
+        when(keyVerifier.verify("qf_live_repeat")).thenReturn(Mono.just(
+                new ApiKeyVerifyResult(true, 9L, 1L, "Team-A", "qf_live_...rep", 60, 1_000_000L, "ACTIVE")
+        ));
+        when(rateLimiter.check(eq(9L), eq(60), anyString()))
+                .thenReturn(Mono.just(new ReactiveRpmRateLimiter.RateLimitDecision(true, 59)));
+        when(chain.filter(any())).thenReturn(Mono.empty());
+
+        MockServerWebExchange e1 = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/v1/chat/completions")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer qf_live_repeat")
+                        .header(QuotaFlowConstants.HEADER_REQUEST_ID, "fixed-client-id")
+                        .build()
+        );
+        MockServerWebExchange e2 = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/v1/chat/completions")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer qf_live_repeat")
+                        .header(QuotaFlowConstants.HEADER_REQUEST_ID, "fixed-client-id")
+                        .build()
+        );
+
+        StepVerifier.create(filter.filter(e1, chain)).verifyComplete();
+        StepVerifier.create(filter.filter(e2, chain)).verifyComplete();
+
+        ArgumentCaptor<String> memberCaptor = ArgumentCaptor.forClass(String.class);
+        verify(rateLimiter, org.mockito.Mockito.times(2)).check(eq(9L), eq(60), memberCaptor.capture());
+        java.util.List<String> members = memberCaptor.getAllValues();
+        org.junit.jupiter.api.Assertions.assertNotEquals("fixed-client-id", members.get(0));
+        org.junit.jupiter.api.Assertions.assertNotEquals(members.get(0), members.get(1));
+    }
+
+    @Test
+    void returns503WhenTenantServiceIsTemporarilyUnavailable() {
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/v1/chat/completions")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer qf_live_any")
+                        .build()
+        );
+        when(keyVerifier.verify("qf_live_any")).thenReturn(Mono.just(ApiKeyVerifyResult.unavailable()));
+
+        StepVerifier.create(filter.filter(exchange, chain)).verifyComplete();
+
+        assertEquals(503, exchange.getResponse().getStatusCode().value());
+        verify(chain, never()).filter(any());
+    }
 }

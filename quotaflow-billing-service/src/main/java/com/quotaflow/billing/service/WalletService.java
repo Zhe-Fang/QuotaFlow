@@ -9,6 +9,9 @@ import com.quotaflow.common.api.QuotaFlowException;
 import com.quotaflow.common.constant.QuotaFlowConstants;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -24,6 +27,8 @@ import java.util.concurrent.TimeUnit;
  */
 @Service
 public class WalletService {
+
+    private static final Logger log = LoggerFactory.getLogger(WalletService.class);
 
     private final TenantWalletRepository walletRepository;
     private final WalletTopupRepository topupRepository;
@@ -81,7 +86,15 @@ public class WalletService {
 
         return executeWithTenantLock(tenantId, () -> {
             TopUpTxResult txResult = transactionTemplate.execute(status -> {
-                if (topupRepository.findByTopupRef(resolvedRef).isPresent()) {
+                var existingOpt = topupRepository.findByTopupRef(resolvedRef);
+                if (existingOpt.isPresent()) {
+                    WalletTopupEntity existing = existingOpt.get();
+                    if (!tenantId.equals(existing.getTenantId())) {
+                        throw new QuotaFlowException(
+                                ErrorCode.DUPLICATE_REQUEST,
+                                "topupRef '" + resolvedRef + "' already belongs to another tenant"
+                        );
+                    }
                     TenantWalletEntity existingWallet = walletRepository.findById(tenantId)
                             .orElseGet(() -> createEmptyWallet(tenantId));
                     return new TopUpTxResult(false, existingWallet.getBalanceMicroUsd(), existingWallet.getTotalTopupMicroUsd());
@@ -94,8 +107,17 @@ public class WalletService {
                 Long redisCurrent = quotaEngine.getBalanceOrNull(tenantId);
                 long effectiveBase = redisCurrent != null ? redisCurrent : baseline;
 
-                wallet.setBalanceMicroUsd(effectiveBase + amountMicroUsd);
-                wallet.setTotalTopupMicroUsd(wallet.getTotalTopupMicroUsd() + amountMicroUsd);
+                long updatedBalance;
+                long updatedTotalTopup;
+                try {
+                    updatedBalance = Math.addExact(effectiveBase, amountMicroUsd);
+                    updatedTotalTopup = Math.addExact(wallet.getTotalTopupMicroUsd(), amountMicroUsd);
+                } catch (ArithmeticException overflow) {
+                    throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Top-up amount exceeds maximum supported wallet balance");
+                }
+
+                wallet.setBalanceMicroUsd(updatedBalance);
+                wallet.setTotalTopupMicroUsd(updatedTotalTopup);
                 wallet.setUpdatedAt(Instant.now());
                 walletRepository.save(wallet);
 
@@ -106,7 +128,7 @@ public class WalletService {
                 topup.setRemark(remark == null ? "" : remark.trim());
                 topupRepository.save(topup);
 
-                return new TopUpTxResult(true, baseline, wallet.getTotalTopupMicroUsd());
+                return new TopUpTxResult(true, baseline, updatedTotalTopup);
             });
 
             if (txResult == null || !txResult.applied()) {
@@ -114,15 +136,21 @@ public class WalletService {
             }
 
             // MySQL transaction is now committed; safely hydrate/increment Redis while still holding the lock
-            if (quotaEngine.getBalanceOrNull(tenantId) == null) {
-                quotaEngine.setBalanceIfAbsent(tenantId, txResult.previousMysqlBalance());
+            try {
+                if (quotaEngine.getBalanceOrNull(tenantId) == null) {
+                    quotaEngine.setBalanceIfAbsent(tenantId, txResult.previousMysqlBalance());
+                }
+                Long newRedisBalance = quotaEngine.incrementBalance(tenantId, amountMicroUsd);
+                long resolvedBalance = newRedisBalance == null
+                        ? Math.addExact(txResult.previousMysqlBalance(), amountMicroUsd)
+                        : newRedisBalance;
+                return new WalletSnapshot(tenantId, resolvedBalance, resolvedBalance, txResult.totalTopupMicroUsd(), true);
+            } catch (Exception redisEx) {
+                log.error("MySQL top-up committed for tenantId={} (ref={}), but Redis balance update failed: {}. "
+                        + "Run reconcile(autoRepair=true) once Redis recovers.", tenantId, resolvedRef, redisEx.getMessage());
+                long mysqlBal = Math.addExact(txResult.previousMysqlBalance(), amountMicroUsd);
+                return new WalletSnapshot(tenantId, mysqlBal, mysqlBal, txResult.totalTopupMicroUsd(), false);
             }
-            Long newRedisBalance = quotaEngine.incrementBalance(tenantId, amountMicroUsd);
-            long resolvedBalance = newRedisBalance == null
-                    ? txResult.previousMysqlBalance() + amountMicroUsd
-                    : newRedisBalance;
-
-            return new WalletSnapshot(tenantId, resolvedBalance, resolvedBalance, txResult.totalTopupMicroUsd(), true);
         });
     }
 
@@ -149,11 +177,14 @@ public class WalletService {
 
     /**
      * Flushes all wallets whose hot Redis balance has drifted from their MySQL checkpoint.
-     * Skips already-aligned wallets to avoid unnecessary lock contention and disk writes.
+     * Skips already-aligned wallets and tenants with active in-flight reservations to avoid checkpointing frozen holds.
      */
     public int syncAllDriftedWallets() {
         int synced = 0;
         for (TenantWalletEntity w : walletRepository.findAll()) {
+            if (quotaEngine.countActiveReservations(w.getTenantId()) > 0) {
+                continue;
+            }
             Long redisVal = quotaEngine.getBalanceOrNull(w.getTenantId());
             if (redisVal != null && redisVal != w.getBalanceMicroUsd()) {
                 syncBalanceToMysql(w.getTenantId());
@@ -238,7 +269,13 @@ public class WalletService {
 
     public WalletSnapshot getWalletSnapshot(Long tenantId) {
         TenantWalletEntity w = walletRepository.findById(tenantId)
-                .orElseGet(() -> createEmptyWallet(tenantId));
+                .orElseGet(() -> {
+                    try {
+                        return createEmptyWallet(tenantId);
+                    } catch (DataIntegrityViolationException race) {
+                        return walletRepository.findById(tenantId).orElseThrow(() -> race);
+                    }
+                });
         Long redisVal = quotaEngine.getBalanceOrNull(tenantId);
         long live = redisVal == null ? w.getBalanceMicroUsd() : redisVal;
         return new WalletSnapshot(tenantId, live, w.getBalanceMicroUsd(),
@@ -262,7 +299,8 @@ public class WalletService {
         RLock lock = redissonClient.getLock(QuotaFlowConstants.REDIS_LOCK_BALANCE_PREFIX + tenantId);
         boolean locked = false;
         try {
-            locked = lock.tryLock(5, 15, TimeUnit.SECONDS);
+            // Omit explicit leaseTime to enable Redisson Watchdog automatic lease renewal (prevents early expiry under slow DB I/O)
+            locked = lock.tryLock(5, TimeUnit.SECONDS);
             if (!locked) {
                 throw new QuotaFlowException(ErrorCode.INTERNAL_ERROR, "Failed to acquire wallet lock for tenant " + tenantId);
             }

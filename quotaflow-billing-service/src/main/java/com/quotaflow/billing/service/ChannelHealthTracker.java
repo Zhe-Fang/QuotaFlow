@@ -119,8 +119,12 @@ public class ChannelHealthTracker {
             return;
         }
         try {
-            boolean wasHalfOpen = Boolean.TRUE.equals(redisTemplate.hasKey(halfOpenKey(channelId)));
-            if (wasHalfOpen) {
+            CircuitState currentState = getState(channelId);
+            if (currentState == CircuitState.OPEN) {
+                // Already OPEN: ignore concurrent in-flight failures so they do not escalate backoff prematurely
+                return;
+            }
+            if (currentState == CircuitState.HALF_OPEN) {
                 tripOpen(channelId, channelName, "half-open recovery probe failed");
                 return;
             }

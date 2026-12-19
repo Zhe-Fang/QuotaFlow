@@ -14,6 +14,7 @@ public final class QuotaFlowConstants {
     public static final String HEADER_RPM_LIMIT = "X-Rpm-Limit";
     public static final String HEADER_TPM_LIMIT = "X-Tpm-Limit";
     public static final String HEADER_ESTIMATED_TOKENS = "X-Estimated-Tokens";
+    public static final String HEADER_ESTIMATED_PROMPT_TOKENS = "X-QuotaFlow-Estimated-Prompt-Tokens";
     public static final String HEADER_ALERT_THRESHOLD = "X-Alert-Threshold-MicroUsd";
     public static final String HEADER_COST_MICRO_USD = "X-QuotaFlow-Cost-MicroUsd";
     public static final String HEADER_BALANCE_MICRO_USD = "X-QuotaFlow-Balance-MicroUsd";
@@ -31,6 +32,7 @@ public final class QuotaFlowConstants {
     public static final String REDIS_TPM_LIMIT_PREFIX = "qf:tpm:";
     public static final String REDIS_BALANCE_PREFIX = "qf:balance:";
     public static final String REDIS_RESERVE_PREFIX = "qf:reserve:";
+    public static final String REDIS_TENANT_RESERVE_ACTIVE_PREFIX = "qf:reserve:active:";
     public static final String REDIS_IDEMPOTENCY_PREFIX = "qf:idem:";
     public static final String REDIS_LOCK_BALANCE_PREFIX = "qf:lock:balance:";
     public static final String REDIS_ALERT_COOLDOWN_PREFIX = "qf:alert:cooldown:";
@@ -59,4 +61,6 @@ public final class QuotaFlowConstants {
     public static final String MQ_RESERVE_TIMEOUT_EXCHANGE = "quotaflow.reserve.timeout.exchange";
     public static final String MQ_RESERVE_TIMEOUT_QUEUE = "quotaflow.reserve.timeout.queue";
     public static final String MQ_RESERVE_TIMEOUT_ROUTING_KEY = "reserve.timeout";
+    public static final String MQ_RESERVE_TIMEOUT_DLQ = "quotaflow.reserve.timeout.dlq";
+    public static final String MQ_RESERVE_TIMEOUT_DLQ_ROUTING_KEY = "reserve.timeout.dead";
 }
