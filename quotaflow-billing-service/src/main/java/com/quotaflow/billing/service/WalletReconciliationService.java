@@ -1,9 +1,12 @@
 package com.quotaflow.billing.service;
 
 import com.quotaflow.billing.client.LedgerServiceClient;
+import com.quotaflow.common.api.ErrorCode;
+import com.quotaflow.common.api.QuotaFlowException;
 import com.quotaflow.common.dto.TenantLedgerTotals;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -17,13 +20,24 @@ public class WalletReconciliationService {
 
     private final WalletService walletService;
     private final LedgerServiceClient ledgerServiceClient;
+    private final BillingOutboxRelayService outboxRelayService;
 
     public WalletReconciliationService(
             WalletService walletService,
             LedgerServiceClient ledgerServiceClient
     ) {
+        this(walletService, ledgerServiceClient, null);
+    }
+
+    @Autowired
+    public WalletReconciliationService(
+            WalletService walletService,
+            LedgerServiceClient ledgerServiceClient,
+            BillingOutboxRelayService outboxRelayService
+    ) {
         this.walletService = walletService;
         this.ledgerServiceClient = ledgerServiceClient;
+        this.outboxRelayService = outboxRelayService;
     }
 
     /**
@@ -47,6 +61,18 @@ public class WalletReconciliationService {
      * (total_topup - ledger_total_cost) and optionally repairs any detected drift.
      */
     public WalletService.ReconciliationReport reconcileTenant(Long tenantId, boolean autoRepair) {
+        if (autoRepair && outboxRelayService != null) {
+            BillingOutboxRelayService.OutboxStats outbox = outboxRelayService.getStats();
+            long inFlightOutbox = outbox.pending() + outbox.processing();
+            if (inFlightOutbox > 0) {
+                throw new QuotaFlowException(
+                        ErrorCode.BAD_REQUEST,
+                        "Cannot auto-repair wallet while " + inFlightOutbox
+                                + " billing outbox event(s) are still in-flight (pending=" + outbox.pending()
+                                + ", processing=" + outbox.processing() + "); retry once outbox drains"
+                );
+            }
+        }
         TenantLedgerTotals totals = ledgerServiceClient.getTenantTotals(tenantId);
         return walletService.reconcileBalance(
                 tenantId,

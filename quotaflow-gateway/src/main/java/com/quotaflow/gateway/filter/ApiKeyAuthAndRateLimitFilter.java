@@ -85,7 +85,11 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
                 ? "req-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16)
                 : existingReqId.trim();
 
-        exchange.getResponse().getHeaders().set(QuotaFlowConstants.HEADER_REQUEST_ID, requestId);
+        // Ensure exactly ONE X-Request-Id header is written even if downstream services also set it
+        exchange.getResponse().beforeCommit(() -> {
+            exchange.getResponse().getHeaders().set(QuotaFlowConstants.HEADER_REQUEST_ID, requestId);
+            return Mono.empty();
+        });
 
         String path = exchange.getRequest().getURI().getPath();
         if (path.startsWith("/api/")) {
@@ -219,6 +223,7 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
     private Mono<Void> writeError(ServerWebExchange exchange, ErrorCode errorCode, String message, String requestId) {
         ServerHttpResponse response = exchange.getResponse();
         response.setStatusCode(HttpStatusCode.valueOf(errorCode.httpStatus()));
+        response.getHeaders().set(QuotaFlowConstants.HEADER_REQUEST_ID, requestId);
         response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
         byte[] payload;
         try {

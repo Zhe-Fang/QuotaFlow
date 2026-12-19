@@ -294,9 +294,12 @@ public class TenantManagementService {
 
     private void evictAllModelRouteCaches() {
         try {
-            Set<String> keys = redisTemplate.keys(QuotaFlowConstants.REDIS_MODEL_ROUTE_CACHE + "*");
-            if (keys != null && !keys.isEmpty()) {
-                redisTemplate.delete(keys);
+            // Avoid O(N) blocking Redis KEYS * command: compute exact cache keys from model_pricing catalog
+            List<String> exactKeys = modelPricingRepository.findAll().stream()
+                    .map(m -> QuotaFlowConstants.REDIS_MODEL_ROUTE_CACHE + m.getModelName())
+                    .toList();
+            if (!exactKeys.isEmpty()) {
+                redisTemplate.delete(exactKeys);
             }
         } catch (Exception e) {
             log.warn("Failed to evict model route caches: {}", e.getMessage());

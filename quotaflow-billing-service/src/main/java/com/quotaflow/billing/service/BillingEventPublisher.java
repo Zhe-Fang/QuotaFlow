@@ -9,10 +9,13 @@ import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.stereotype.Component;
 
+import java.util.concurrent.TimeUnit;
+
 @Component
 public class BillingEventPublisher {
 
     private static final Logger log = LoggerFactory.getLogger(BillingEventPublisher.class);
+    private static final long CONFIRM_TIMEOUT_SECONDS = 5L;
 
     private final RabbitTemplate rabbitTemplate;
 
@@ -43,6 +46,7 @@ public class BillingEventPublisher {
     }
 
     public void publishUsageSettledOrThrow(UsageSettledEvent event) {
+        CorrelationData correlation = new CorrelationData("usage-" + event.requestId());
         rabbitTemplate.convertAndSend(
                 QuotaFlowConstants.MQ_EVENTS_EXCHANGE,
                 QuotaFlowConstants.MQ_USAGE_SETTLED_ROUTING_KEY,
@@ -56,8 +60,28 @@ public class BillingEventPublisher {
                     }
                     return msg;
                 },
-                new CorrelationData("usage-" + event.requestId())
+                correlation
         );
+        // Wait for real RabbitMQ Broker Publisher Confirm so Outbox NEVER marks a NACKed/unroutable event as SENT
+        try {
+            CorrelationData.Confirm confirm = correlation.getFuture().get(CONFIRM_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (confirm == null || !confirm.isAck()) {
+                throw new IllegalStateException("RabbitMQ broker NACK for requestId=" + event.requestId()
+                        + (confirm != null && confirm.getReason() != null ? ": " + confirm.getReason() : ""));
+            }
+            if (correlation.getReturned() != null) {
+                throw new IllegalStateException("RabbitMQ message unroutable for requestId=" + event.requestId()
+                        + ": " + correlation.getReturned().getReplyText());
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted waiting for RabbitMQ confirm for requestId=" + event.requestId(), ie);
+        } catch (RuntimeException re) {
+            throw re;
+        } catch (Exception ex) {
+            throw new IllegalStateException("RabbitMQ publisher confirm failed for requestId=" + event.requestId()
+                    + ": " + ex.getMessage(), ex);
+        }
     }
 
     public void publishUsageSettled(UsageSettledEvent event) {
