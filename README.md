@@ -6,7 +6,7 @@
 
 Two-Phase Redis Lua Reserve/Settle · SSE Anti-Free-Ride Partial Billing · Java 21 Virtual Threads · Multi-Pod `SKIP LOCKED` Outbox · 3-State Half-Open Circuit Breaker · Caffeine L1 + Redis L2 Pub/Sub · RPM+TPM Dual Limiting
 
-[![CI](https://github.com/lifuxiaojiedegou/QuotaFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lifuxiaojiedegou/QuotaFlow/actions/workflows/ci.yml)
+[![CI](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml)
 [![Java 21 + Spring Boot 3.5](https://img.shields.io/badge/Backend-Java%2021%20%2B%20Spring%20Boot%203.5%20%2B%20Spring%20Cloud%202025-6DB33F?logo=springboot&logoColor=white)](pom.xml)
 [![React 19 + TypeScript](https://img.shields.io/badge/Console-React%2019%20%2B%20TypeScript%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
 [![Tests](https://img.shields.io/badge/Tests-65%20Unit%20%2B%2018%20Real--Middleware%20IT-2EA043)](.github/workflows/ci.yml)

@@ -6,7 +6,7 @@
 
 Redis Lua 两阶段预扣/结算 · SSE 断连防白嫖部分结算 · Java 21 虚拟线程 · 多实例 `SKIP LOCKED` Outbox · 三态半开熔断器 · Caffeine+Redis Pub/Sub 多级缓存 · RPM+TPM 双维限流
 
-[![CI](https://github.com/lifuxiaojiedegou/QuotaFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lifuxiaojiedegou/QuotaFlow/actions/workflows/ci.yml)
+[![CI](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml)
 [![Java 21 + Spring Boot 3.5](https://img.shields.io/badge/Backend-Java%2021%20%2B%20Spring%20Boot%203.5%20%2B%20Spring%20Cloud%202025-6DB33F?logo=springboot&logoColor=white)](pom.xml)
 [![React 19 + TypeScript](https://img.shields.io/badge/Console-React%2019%20%2B%20TypeScript%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
 [![Tests](https://img.shields.io/badge/Tests-65%20单测%20%2B%2018%20真实中间件集成-2EA043)](.github/workflows/ci.yml)
