@@ -9,8 +9,8 @@ Redis Lua 两阶段预扣/结算 · SSE 断连防白嫖部分结算 · Java 21 �
 [![CI](https://github.com/lifuxiaojiedegou/QuotaFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lifuxiaojiedegou/QuotaFlow/actions/workflows/ci.yml)
 [![Java 21 + Spring Boot 3.5](https://img.shields.io/badge/Backend-Java%2021%20%2B%20Spring%20Boot%203.5%20%2B%20Spring%20Cloud%202025-6DB33F?logo=springboot&logoColor=white)](pom.xml)
 [![React 19 + TypeScript](https://img.shields.io/badge/Console-React%2019%20%2B%20TypeScript%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
-[![Tests](https://img.shields.io/badge/Tests-39%20单测%20%2B%2018%20真实中间件集成-2EA043)](.github/workflows/ci.yml)
-[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20行覆盖率-68.75%25%20(网关%2076.67%25%20%C2%B7%20计费%2074.51%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
+[![Tests](https://img.shields.io/badge/Tests-65%20单测%20%2B%2018%20真实中间件集成-2EA043)](.github/workflows/ci.yml)
+[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20行覆盖率-79.96%25%20(网关%2084.77%25%20%C2%B7%20计费%2080.40%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![MySQL 8.4 200K Pagination](https://img.shields.io/badge/20万行深分页-95.2ms%20%E2%86%92%200.05ms-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-2496ED?logo=docker&logoColor=white)](docker/docker-compose.full.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -112,8 +112,8 @@ QuotaFlow 不止步于简单转发代理，而是直面多租户 AI 网关在线
 
 | 验证维度 | 实测基线 |
 | :--- | :--- |
-| **GitHub Actions 真实容器 CI** | **39 项单元测试 + 18 项真实中间件集成测试（`*IT.java`，共 57 项）全绿通过** |
-| **JaCoCo 合并行覆盖率** | 总计 **68.75%**（`gateway` **76.67%** · `billing` **74.51%** · `ledger` **70.14%** · `tenant` **56.55%**） |
+| **GitHub Actions 真实容器 CI** | **65 项单元测试 + 18 项真实中间件集成测试（`*IT.java`，共 83 项）全绿通过** |
+| **JaCoCo 合并行覆盖率** | 总计 **79.96%**（`ledger` **85.42%** · `gateway` **84.77%** · `billing` **80.40%** · `common` **78.02%** · `tenant` **71.01%**） |
 | **MySQL 8.4 20 万行深分页对比** | `OFFSET 90,000`：**95.20 ms**（扫 90,020 行）→ Keyset 游标：**0.050 ms**（扫 40 行），实测提速 **1,904x** |
 | **多梯度并发压测（10 / 25 / 40 并发）** | 单机 Docker + Mock 上游最高 **79.78 req/s**（P95 `171 ms`），每轮实扣合计 == Redis 余额差（**0 误差**） |
 | **生产级故障注入与并发集成验证** | 全部真实中间件通过：**双并发 `SKIP LOCKED` 3+3 零重叠**、**6 并发半开单探测**、**SSE 断连 `PARTIAL` 部分结算**、**Pub/Sub 毫秒级 L1 驱逐**、**O(1) TPM 令牌桶**、**DLQ 安全回放** |

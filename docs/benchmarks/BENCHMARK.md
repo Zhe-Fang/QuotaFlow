@@ -17,9 +17,9 @@
 
 | 类别 | 执行范围 | 结果 |
 | :--- | :--- | :--- |
-| 单元测试（Surefire） | 5 个模块共 **39 项**单元测试（含微美元计费、SHA-256、Cache Aside、管理员鉴权、TPM 429 拦截、三态半开熔断、SSE 断连部分结算、Outbox 补偿、真实 HTTP/SSE 上游容错与 400 降级、消费幂等与 DLQ） | **39 / 39 通过**（0 失败） |
+| 单元测试（Surefire） | 5 个模块共 **65 项**单元测试（含微美元计费、OpenAI Tool Calling/Cache 序列化、SHA-256、Cache Aside 与 Pub/Sub 失效、精确删缓存、管理员鉴权、TPM 零拷贝估算与 429 拦截、三态半开熔断、SSE 断连部分结算、SSE 502 JSON 重置、MQ Broker NACK Confirm、在途 Outbox 对账拦截、Outbox 补偿、消费幂等与 DLQ 回放、MDC 清理） | **65 / 65 通过**（0 失败） |
 | 真实中间件集成测试（Failsafe `*IT`） | 4 个服务共 **18 项**真实 MySQL / Redis / Redisson / RabbitMQ 集成测试（含 50 线程并发 Lua 零超扣、8 线程并发 Redisson 充值幂等、双并发 `FOR UPDATE SKIP LOCKED` Outbox 3+3 零重叠、6 线程半开单探测、二阶段 TPM 回补、账实对账漂移检测与锁内自动修复、MySQL 游标分页零重复 + `EXPLAIN` 零 `filesort`、RabbitMQ 重复投递去重 + 告警冷却 + 孤儿预扣超时回滚 + DLQ 回放、Reactive Redis 滑窗 RPM + O(1) 令牌桶 TPM + Pub/Sub 毫秒级 L1 Caffeine 失效） | **18 / 18 通过**（0 失败） |
-| JaCoCo 0.8.16 行覆盖率（合并单元 + 集成） | `gateway` **76.67%** · `billing` **74.51%** · `ledger` **70.14%** · `tenant` **56.55%** · **总计 68.75%** (`1,355 / 1,971`) | GitHub Actions CI 自动归档 |
+| JaCoCo 0.8.16 行覆盖率（合并单元 + 集成） | `ledger` **85.42%** · `gateway` **84.77%** · `billing` **80.40%** · `common` **78.02%** · `tenant` **71.01%** · **总计 79.96%** (`1,604 / 2,006`) | GitHub Actions CI 自动归档 |
 
 ---
 
