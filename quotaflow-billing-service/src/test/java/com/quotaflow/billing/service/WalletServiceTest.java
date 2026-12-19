@@ -1,0 +1,120 @@
+package com.quotaflow.billing.service;
+
+import com.quotaflow.billing.entity.TenantWalletEntity;
+import com.quotaflow.billing.entity.WalletTopupEntity;
+import com.quotaflow.billing.repository.TenantWalletRepository;
+import com.quotaflow.billing.repository.WalletTopupRepository;
+import com.quotaflow.common.constant.QuotaFlowConstants;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class WalletServiceTest {
+
+    @Mock
+    private TenantWalletRepository walletRepository;
+    @Mock
+    private WalletTopupRepository topupRepository;
+    @Mock
+    private RedisQuotaEngine quotaEngine;
+    @Mock
+    private RedissonClient redissonClient;
+    @Mock
+    private RLock rLock;
+
+    private WalletService walletService;
+
+    @BeforeEach
+    void setUp() {
+        TransactionTemplate immediateTx = new TransactionTemplate() {
+            @Override
+            public <T> T execute(TransactionCallback<T> action) {
+                return action.doInTransaction(mock(TransactionStatus.class));
+            }
+        };
+        walletService = new WalletService(walletRepository, topupRepository, quotaEngine, redissonClient, immediateTx);
+    }
+
+    @Test
+    void hydratesColdRedisBalanceFromMysqlUnderRedissonLock() throws Exception {
+        TenantWalletEntity wallet = new TenantWalletEntity();
+        wallet.setTenantId(1L);
+        wallet.setBalanceMicroUsd(10_000_000L);
+
+        when(quotaEngine.getBalanceOrNull(1L)).thenReturn(null, null);
+        when(redissonClient.getLock(QuotaFlowConstants.REDIS_LOCK_BALANCE_PREFIX + "1")).thenReturn(rLock);
+        when(rLock.tryLock(5, 15, TimeUnit.SECONDS)).thenReturn(true);
+        when(rLock.isHeldByCurrentThread()).thenReturn(true);
+        when(walletRepository.findById(1L)).thenReturn(Optional.of(wallet));
+
+        long hydrated = walletService.ensureBalanceHydrated(1L);
+
+        assertEquals(10_000_000L, hydrated);
+        verify(quotaEngine).setBalanceIfAbsent(1L, 10_000_000L);
+        verify(rLock).unlock();
+    }
+
+    @Test
+    void idempotentTopUpSkipsDuplicateTopupRefUnderLock() throws Exception {
+        TenantWalletEntity wallet = new TenantWalletEntity();
+        wallet.setTenantId(1L);
+        wallet.setBalanceMicroUsd(15_000_000L);
+        wallet.setTotalTopupMicroUsd(15_000_000L);
+
+        when(redissonClient.getLock(QuotaFlowConstants.REDIS_LOCK_BALANCE_PREFIX + "1")).thenReturn(rLock);
+        when(rLock.tryLock(5, 15, TimeUnit.SECONDS)).thenReturn(true);
+        when(rLock.isHeldByCurrentThread()).thenReturn(true);
+        when(topupRepository.findByTopupRef("dup-ref-1")).thenReturn(Optional.of(new WalletTopupEntity()));
+        when(walletRepository.findById(1L)).thenReturn(Optional.of(wallet));
+        when(quotaEngine.getBalanceOrNull(1L)).thenReturn(15_000_000L);
+
+        WalletService.WalletSnapshot snap = walletService.topUp(1L, 5_000_000L, "dup-ref-1", "duplicate");
+
+        assertEquals(15_000_000L, snap.redisBalanceMicroUsd());
+        verify(quotaEngine, never()).incrementBalance(any(), any(Long.class));
+        verify(topupRepository, never()).save(any());
+        verify(rLock).unlock();
+    }
+
+    @Test
+    void topUpIncrementsRedisAndPersistsWalletAndTopupRecord() throws Exception {
+        TenantWalletEntity wallet = new TenantWalletEntity();
+        wallet.setTenantId(1L);
+        wallet.setBalanceMicroUsd(10_000_000L);
+        wallet.setTotalTopupMicroUsd(10_000_000L);
+
+        when(redissonClient.getLock(QuotaFlowConstants.REDIS_LOCK_BALANCE_PREFIX + "1")).thenReturn(rLock);
+        when(rLock.tryLock(5, 15, TimeUnit.SECONDS)).thenReturn(true);
+        when(rLock.isHeldByCurrentThread()).thenReturn(true);
+        when(topupRepository.findByTopupRef("topup-ref-new")).thenReturn(Optional.empty());
+        when(walletRepository.findById(1L)).thenReturn(Optional.of(wallet));
+        when(quotaEngine.getBalanceOrNull(1L)).thenReturn(10_000_000L);
+        when(quotaEngine.incrementBalance(1L, 5_000_000L)).thenReturn(15_000_000L);
+
+        WalletService.WalletSnapshot snap = walletService.topUp(1L, 5_000_000L, "topup-ref-new", "add $5");
+
+        assertEquals(15_000_000L, snap.redisBalanceMicroUsd());
+        assertEquals(15_000_000L, snap.totalTopupMicroUsd());
+        verify(walletRepository).save(wallet);
+        verify(topupRepository).save(any(WalletTopupEntity.class));
+        verify(rLock).unlock();
+    }
+}

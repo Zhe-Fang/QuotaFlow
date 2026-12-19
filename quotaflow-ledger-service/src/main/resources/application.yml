@@ -1,0 +1,52 @@
+server:
+  port: 8083
+
+spring:
+  application:
+    name: quotaflow-ledger-service
+  datasource:
+    url: jdbc:mysql://${QF_MYSQL_HOST:localhost}:${QF_MYSQL_PORT:3307}/quotaflow_ledger?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai
+    username: ${QF_MYSQL_USER:quotaflow}
+    password: ${QF_MYSQL_PASS:quotaflow_app_pass}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+  data:
+    redis:
+      host: ${QF_REDIS_HOST:localhost}
+      port: ${QF_REDIS_PORT:6379}
+  rabbitmq:
+    host: ${QF_RABBITMQ_HOST:localhost}
+    port: ${QF_RABBITMQ_PORT:5672}
+    username: ${QF_RABBITMQ_USER:quotaflow}
+    password: ${QF_RABBITMQ_PASS:quotaflow_mq_pass}
+    listener:
+      simple:
+        acknowledge-mode: manual
+        prefetch: 20
+  cloud:
+    nacos:
+      discovery:
+        server-addr: ${QF_NACOS_ADDR:localhost:8848}
+        enabled: ${QF_NACOS_ENABLED:true}
+
+quotaflow:
+  reserve:
+    timeout-ms: ${QF_RESERVE_TIMEOUT_MS:60000}
+  alert:
+    cooldown-seconds: 300
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+
+logging:
+  level:
+    com.quotaflow: INFO

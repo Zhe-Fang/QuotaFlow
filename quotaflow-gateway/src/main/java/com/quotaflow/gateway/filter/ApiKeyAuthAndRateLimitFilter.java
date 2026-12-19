@@ -1,0 +1,167 @@
+package com.quotaflow.gateway.filter;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.quotaflow.common.api.ApiResponse;
+import com.quotaflow.common.api.ErrorCode;
+import com.quotaflow.common.constant.QuotaFlowConstants;
+import com.quotaflow.gateway.service.GatewayApiKeyVerifier;
+import com.quotaflow.gateway.service.ReactiveRpmRateLimiter;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.cloud.gateway.filter.GatewayFilterChain;
+import org.springframework.cloud.gateway.filter.GlobalFilter;
+import org.springframework.core.Ordered;
+import org.springframework.core.io.buffer.DataBuffer;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
+import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.http.server.reactive.ServerHttpResponse;
+import org.springframework.stereotype.Component;
+import org.springframework.web.server.ServerWebExchange;
+import reactor.core.publisher.Mono;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.UUID;
+
+/**
+ * Edge security & traffic filter:
+ * 1) Injects X-Request-Id on every request.
+ * 2) Protects /api/** management routes with constant-time X-Admin-Token validation.
+ * 3) For /v1/** OpenAI proxy routes: validates Bearer API Key, enforces Redis Lua RPM rate limit,
+ *    strips any client-spoofed identity headers, and propagates trusted X-Tenant-Id / X-Api-Key-Id downstream.
+ */
+@Component
+public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
+
+    private final GatewayApiKeyVerifier keyVerifier;
+    private final ReactiveRpmRateLimiter rateLimiter;
+    private final ObjectMapper objectMapper;
+    private final String adminToken;
+
+    public ApiKeyAuthAndRateLimitFilter(
+            GatewayApiKeyVerifier keyVerifier,
+            ReactiveRpmRateLimiter rateLimiter,
+            ObjectMapper objectMapper,
+            @Value("${quotaflow.admin.token:qf_admin_local_2026}") String adminToken
+    ) {
+        this.keyVerifier = keyVerifier;
+        this.rateLimiter = rateLimiter;
+        this.objectMapper = objectMapper;
+        this.adminToken = adminToken == null ? "" : adminToken.trim();
+    }
+
+    @Override
+    public int getOrder() {
+        return -100;
+    }
+
+    @Override
+    public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
+        String existingReqId = exchange.getRequest().getHeaders().getFirst(QuotaFlowConstants.HEADER_REQUEST_ID);
+        String requestId = (existingReqId == null || existingReqId.isBlank())
+                ? "req-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16)
+                : existingReqId.trim();
+
+        exchange.getResponse().getHeaders().set(QuotaFlowConstants.HEADER_REQUEST_ID, requestId);
+
+        String path = exchange.getRequest().getURI().getPath();
+        if (path.startsWith("/api/")) {
+            String supplied = exchange.getRequest().getHeaders().getFirst(QuotaFlowConstants.HEADER_ADMIN_TOKEN);
+            if (!isValidAdminToken(supplied)) {
+                return writeError(exchange, ErrorCode.UNAUTHORIZED, "Invalid or missing X-Admin-Token header", requestId);
+            }
+            ServerHttpRequest mutated = exchange.getRequest().mutate()
+                    .header(QuotaFlowConstants.HEADER_REQUEST_ID, requestId)
+                    .build();
+            return chain.filter(exchange.mutate().request(mutated).build());
+        }
+
+        if (!path.startsWith("/v1/")) {
+            ServerHttpRequest mutated = exchange.getRequest().mutate()
+                    .header(QuotaFlowConstants.HEADER_REQUEST_ID, requestId)
+                    .build();
+            return chain.filter(exchange.mutate().request(mutated).build());
+        }
+
+        String rawKey = extractBearerToken(exchange.getRequest().getHeaders().getFirst(HttpHeaders.AUTHORIZATION));
+        if (rawKey == null) {
+            return writeError(exchange, ErrorCode.UNAUTHORIZED, "Missing Authorization: Bearer <qf_key> header", requestId);
+        }
+
+        return keyVerifier.verify(rawKey)
+                .flatMap(keyInfo -> {
+                    if (!keyInfo.valid()) {
+                        ErrorCode code = "DISABLED".equalsIgnoreCase(keyInfo.status())
+                                ? ErrorCode.API_KEY_DISABLED
+                                : ErrorCode.API_KEY_INVALID;
+                        return writeError(exchange, code, code.defaultMessage(), requestId);
+                    }
+
+                    return rateLimiter.check(keyInfo.keyId(), keyInfo.rpmLimit(), requestId)
+                            .flatMap(decision -> {
+                                exchange.getResponse().getHeaders().set("X-RateLimit-Limit", String.valueOf(keyInfo.rpmLimit()));
+                                exchange.getResponse().getHeaders().set("X-RateLimit-Remaining", String.valueOf(decision.remaining()));
+
+                                if (!decision.allowed()) {
+                                    exchange.getResponse().getHeaders().set("Retry-After", "60");
+                                    return writeError(
+                                            exchange,
+                                            ErrorCode.RATE_LIMIT_EXCEEDED,
+                                            "API key exceeded RPM limit (" + keyInfo.rpmLimit() + "/min)",
+                                            requestId
+                                    );
+                                }
+
+                                // Strip spoofable identity headers before injecting verified tenant metadata
+                                ServerHttpRequest downstreamReq = exchange.getRequest().mutate()
+                                        .headers(headers -> {
+                                            headers.remove(QuotaFlowConstants.HEADER_TENANT_ID);
+                                            headers.remove(QuotaFlowConstants.HEADER_API_KEY_ID);
+                                            headers.remove(QuotaFlowConstants.HEADER_RPM_LIMIT);
+                                            headers.remove(QuotaFlowConstants.HEADER_ALERT_THRESHOLD);
+                                            headers.set(QuotaFlowConstants.HEADER_REQUEST_ID, requestId);
+                                            headers.set(QuotaFlowConstants.HEADER_TENANT_ID, String.valueOf(keyInfo.tenantId()));
+                                            headers.set(QuotaFlowConstants.HEADER_API_KEY_ID, String.valueOf(keyInfo.keyId()));
+                                            headers.set(QuotaFlowConstants.HEADER_RPM_LIMIT, String.valueOf(keyInfo.rpmLimit()));
+                                            headers.set(QuotaFlowConstants.HEADER_ALERT_THRESHOLD, String.valueOf(keyInfo.alertThresholdMicroUsd()));
+                                        })
+                                        .build();
+                                return chain.filter(exchange.mutate().request(downstreamReq).build());
+                            });
+                });
+    }
+
+    private boolean isValidAdminToken(String supplied) {
+        if (adminToken.isEmpty() || supplied == null || supplied.isBlank()) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                adminToken.getBytes(StandardCharsets.UTF_8),
+                supplied.trim().getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
+    private String extractBearerToken(String authHeader) {
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            return null;
+        }
+        String token = authHeader.substring(7).trim();
+        return token.isEmpty() ? null : token;
+    }
+
+    private Mono<Void> writeError(ServerWebExchange exchange, ErrorCode errorCode, String message, String requestId) {
+        ServerHttpResponse response = exchange.getResponse();
+        response.setStatusCode(HttpStatusCode.valueOf(errorCode.httpStatus()));
+        response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+        byte[] payload;
+        try {
+            payload = objectMapper.writeValueAsBytes(ApiResponse.fail(errorCode, message, requestId));
+        } catch (Exception e) {
+            payload = ("{\"code\":\"" + errorCode.code() + "\",\"message\":\"" + message + "\"}")
+                    .getBytes(StandardCharsets.UTF_8);
+        }
+        DataBuffer buffer = response.bufferFactory().wrap(payload);
+        return response.writeWith(Mono.just(buffer));
+    }
+}

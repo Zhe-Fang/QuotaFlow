@@ -1,0 +1,53 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: quotaflow-gateway
+  data:
+    redis:
+      host: ${QF_REDIS_HOST:localhost}
+      port: ${QF_REDIS_PORT:6379}
+  cloud:
+    nacos:
+      discovery:
+        server-addr: ${QF_NACOS_ADDR:localhost:8848}
+        enabled: ${QF_NACOS_ENABLED:true}
+    gateway:
+      server:
+        webflux:
+          routes:
+            - id: openai-models-list
+              uri: lb://quotaflow-tenant-service
+              predicates:
+                - Path=/v1/models
+            - id: openai-chat-completions
+              uri: lb://quotaflow-billing-service
+              predicates:
+                - Path=/v1/**
+            - id: tenant-admin-api
+              uri: lb://quotaflow-tenant-service
+              predicates:
+                - Path=/api/tenant/**
+            - id: billing-admin-api
+              uri: lb://quotaflow-billing-service
+              predicates:
+                - Path=/api/billing/**
+            - id: ledger-query-api
+              uri: lb://quotaflow-ledger-service
+              predicates:
+                - Path=/api/ledger/**
+
+quotaflow:
+  admin:
+    token: ${QF_ADMIN_TOKEN:qf_admin_local_2026}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,gateway
+
+logging:
+  level:
+    com.quotaflow: INFO

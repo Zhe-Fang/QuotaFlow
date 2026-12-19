@@ -1,0 +1,14 @@
+.git
+.github
+.cache
+.local
+.idea
+.vscode
+docs
+examples
+scripts
+*.md
+target
+*/target
+frontend/node_modules
+frontend/dist

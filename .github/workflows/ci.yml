@@ -1,0 +1,109 @@
+name: QuotaFlow CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+jobs:
+  frontend-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Type-check and build React console
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+  unit-and-integration-tests:
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: quotaflow_root_pass
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -uroot -pquotaflow_root_pass"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=15
+
+      rabbitmq:
+        image: rabbitmq:3.13-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: quotaflow
+          RABBITMQ_DEFAULT_PASS: quotaflow_mq_pass
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Initialize isolated MySQL schemas
+        run: |
+          mysql -h 127.0.0.1 -P 3307 -u root -pquotaflow_root_pass < docker/mysql/init.sql
+
+      - name: Run unit tests, real-middleware integration tests, and JaCoCo coverage
+        env:
+          QF_MYSQL_HOST: 127.0.0.1
+          QF_MYSQL_PORT: 3307
+          QF_MYSQL_USER: quotaflow
+          QF_MYSQL_PASS: quotaflow_app_pass
+          QF_REDIS_HOST: 127.0.0.1
+          QF_REDIS_PORT: 6379
+          QF_RABBITMQ_HOST: 127.0.0.1
+          QF_RABBITMQ_PORT: 5672
+          QF_RABBITMQ_USER: quotaflow
+          QF_RABBITMQ_PASS: quotaflow_mq_pass
+          QF_NACOS_ENABLED: 'false'
+        run: |
+          chmod +x ./mvnw
+          ./mvnw clean verify -Pintegration-tests -B -Dmaven.repo.local="$HOME/.m2/repository"
+
+      - name: Upload Surefire, Failsafe & JaCoCo reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-and-coverage-reports
+          path: |
+            **/target/surefire-reports/**
+            **/target/failsafe-reports/**
+            **/target/site/jacoco/**
+          retention-days: 14

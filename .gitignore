@@ -1,0 +1,19 @@
+# Maven & IDE
+target/
+*.iml
+.idea/
+.vscode/
+*.log
+*.pid
+
+# Local env, caches & secrets
+.env
+.local/
+.cache/
+docker/data/
+frontend/node_modules/
+frontend/dist/
+
+# OS
+.DS_Store
+Thumbs.db
