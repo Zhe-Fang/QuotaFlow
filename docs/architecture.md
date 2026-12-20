@@ -41,7 +41,7 @@ sequenceDiagram
     end
     G->>B: Strip untrusted headers; inject X-Tenant-Id / X-Api-Key-Id / X-Tpm-Limit / X-Request-Id
     B->>R: SET NX EX qf:idem:{tenantId}:{key} (idempotency guard)
-    B->>T: OpenFeign GET /internal/models/route
+    B->>T: ModelRouteCacheService (L1 Caffeine 30s + Pub/Sub) -> miss: OpenFeign GET /internal/models/route
     B->>R: EVAL quota_reserve.lua (atomic balance pre-deduction)
     Note over B,R: On -2 (cold cache), Redisson RLock + TransactionTemplate hydrates from MySQL minus active holds
     B->>MQ: Publish ReserveTimeoutEvent to TTL+DLX delay queue (180s)

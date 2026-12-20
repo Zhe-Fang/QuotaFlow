@@ -9,10 +9,11 @@ Redis Lua 两阶段预扣/结算 · SSE 断连防白嫖部分结算 · Java 21 �
 [![CI](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml)
 [![Java 21 + Spring Boot 3.5](https://img.shields.io/badge/Backend-Java%2021%20%2B%20Spring%20Boot%203.5%20%2B%20Spring%20Cloud%202025-6DB33F?logo=springboot&logoColor=white)](pom.xml)
 [![React 19 + TypeScript](https://img.shields.io/badge/Console-React%2019%20%2B%20TypeScript%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
-[![Tests](https://img.shields.io/badge/Tests-79%20单测%20%2B%2018%20IT%20%2B%208%20前端-2EA043)](.github/workflows/ci.yml)
-[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20行覆盖率-75.37%25%20(网关%2085.00%25%20%C2%B7%20公共%2083.72%25%20%C2%B7%20账本%2083.38%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
+[![Tests](https://img.shields.io/badge/Tests-83%20单测%20%2B%2018%20IT%20%2B%2010%20前端-2EA043)](.github/workflows/ci.yml)
+[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20行覆盖率-75.55%25%20(网关%2085.00%25%20%C2%B7%20公共%2083.72%25%20%C2%B7%20账本%2083.38%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![MySQL 8.4 200K Pagination](https://img.shields.io/badge/20万行深分页-95.2ms%20%E2%86%92%200.05ms-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-2496ED?logo=docker&logoColor=white)](docker/docker-compose.full.yml)
+[![Live Demo](https://img.shields.io/badge/在线预览-GitHub%20Pages%20(交互式)-2563EB?logo=githubpages&logoColor=white)](https://zhe-fang.github.io/QuotaFlow/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -92,9 +93,13 @@ QuotaFlow 不止步于简单转发代理，而是直面多租户 AI 网关在线
 
 ---
 
-## 控制台预览
+## 控制台预览与在线演示
 
-截取自干净的本地 Docker 全栈演示环境（0 控制台报错，支持瑞士浅色 / 锌灰深色双主题）：
+> **[打开浏览器交互式预览](https://zhe-fang.github.io/QuotaFlow/)**（免安装纯前端内存模拟模式，支持 SSE 流式输出、主备切换、全挂回滚、充值与对账演示；在仓库 Settings → Pages 中将 Source 设为 *GitHub Actions* 即可自动部署）。
+
+| 全链路交互动图（总览仪表盘 → SSE 流式调用 → 主备切流 → 暗色账本 → 请求明细抽屉） |
+| :---: |
+| ![QuotaFlow 演示动图](docs/assets/quotaflow-demo.gif) |
 
 | 总览仪表盘 · 浅色模式（核心 KPI、主备延迟 P50/P95 分布、模型占比、租户余额校准） |
 | :---: |
@@ -104,6 +109,10 @@ QuotaFlow 不止步于简单转发代理，而是直面多租户 AI 网关在线
 | :---: |
 | ![QuotaFlow 账本深色](docs/assets/console-ledger-dark.png) |
 
+| Prometheus + Grafana 实时监控大盘（`docker/docker-compose.observability.yml` · 实测抓取曲线） |
+| :---: |
+| ![QuotaFlow Grafana 监控大盘](docs/assets/grafana-observability.png) |
+
 ---
 
 ## 实测基准与 CI 门禁
@@ -112,10 +121,10 @@ QuotaFlow 不止步于简单转发代理，而是直面多租户 AI 网关在线
 
 | 验证维度 | 实测基线 |
 | :--- | :--- |
-| **GitHub Actions 真实容器 CI** | **79 项后端单测 + 18 项真实中间件集成测试（`*IT.java`）+ 8 项前端 Vitest（共 105 项）全绿通过**，含 ESLint 与多目标 Docker 构建验证 |
-| **JaCoCo 合并行覆盖率** | 总计 **75.37%**（`1,888 / 2,505`；`gateway` **85.00%** · `common` **83.72%** · `ledger` **83.38%** · `billing` **73.56%** · `tenant` **63.24%**，`jacoco:check` 模块底线 `>= 60%`） |
+| **GitHub Actions 真实容器 CI** | **83 项后端单测 + 18 项真实中间件集成测试（`*IT.java`）+ 10 项前端 Vitest（共 111 项）全绿通过**，含 ESLint 与多目标 Docker 构建验证 |
+| **JaCoCo 合并行覆盖率** | 总计 **75.55%**（`1,941 / 2,569`；`gateway` **85.00%** · `common` **83.72%** · `ledger` **83.38%** · `billing` **73.96%** · `tenant` **63.64%**，`jacoco:check` 模块底线 `>= 60%`） |
 | **MySQL 8.4 20 万行深分页对比** | `OFFSET 90,000`：**95.20 ms**（扫 90,020 行）→ Keyset 游标：**0.050 ms**（扫 40 行），实测提速 **1,904x** |
-| **多梯度并发压测（10 / 25 / 40 并发）** | 单机 Docker + Mock 上游最高 **79.78 req/s**（P95 `171 ms`），每轮实扣合计 == Redis 余额差（**0 误差**） |
+| **路由缓存优化前后对比（实测）** | Billing L1 Caffeine + Pub/Sub 失效（**命中率 99.2%**，Feign 调用 `133 → 1`）：**40 并发吞吐 `67.34 → 91.52 req/s`（+35.9%）**，**P95 `246 → 147 ms`（-40.2%）**，资金 **0 误差** |
 | **生产级故障注入与并发集成验证** | 全部真实中间件通过：**双并发 `SKIP LOCKED` 3+3 零重叠**、**6 并发半开单探测**、**SSE 断连 `PARTIAL` 部分结算**、**Pub/Sub 毫秒级 L1 驱逐**、**O(1) TPM 令牌桶**、**DLQ 安全回放** |
 
 > *诚实边界说明*：本地压测基于单机 Docker 与内置 Mock 上游验证并发正确性、SQL 执行计划与资金零漂移，不代表跨机房集群极限吞吐或公网真实大模型网络延迟。

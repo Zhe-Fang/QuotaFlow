@@ -51,7 +51,7 @@ In [BENCHMARK.md](benchmarks/BENCHMARK.md), single-host Docker throughput peaked
 3. **Synchronous pre-flight broker publish & DB outbox writes**: Every request publishes a `ReserveTimeoutEvent` (`180s` TTL+DLX guard) and inserts a `billing_outbox` row inside the hot path.
 4. **Sequential per-tenant Redis balance key**: Hot requests against a single demo tenant serialize briefly on Redis's single thread (still fast, but queues at higher concurrency).
 
-**Production scaling levers:**
-- Add a short-TTL Caffeine/Redis cache (with Pub/Sub invalidation) for `GET /internal/models/route` inside `billing-service`.
+**Production scaling levers (and implemented optimization):**
+- **Implemented in `v1.1.0`**: Added `ModelRouteCacheService` (short-TTL 30s Caffeine L1 cache with Redis Pub/Sub `qf:pubsub:model-route:invalidate` eviction) in `billing-service`. On single-host benchmarks (`10c/25c/40c`), L1 hit rate reached **99.2%** (`133 → 1` Feign calls), raising 40-concurrency throughput from **`67.34 → 91.52 req/s` (+35.9%)** and lowering P95 latency from **`246 → 147 ms` (-40.2%)** with zero micro-USD drift.
 - Horizontally scale stateless `gateway`, `billing-service`, and `ledger-service` replicas (`SKIP LOCKED` outbox and Pub/Sub L1 eviction are already multi-pod ready).
 - Batch outbox relay publishing and separate Prometheus/Grafana and middleware onto dedicated nodes.

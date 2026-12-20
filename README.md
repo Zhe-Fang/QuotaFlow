@@ -9,10 +9,11 @@ Two-Phase Redis Lua Reserve/Settle · SSE Anti-Free-Ride Partial Billing · Java
 [![CI](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml)
 [![Java 21 + Spring Boot 3.5](https://img.shields.io/badge/Backend-Java%2021%20%2B%20Spring%20Boot%203.5%20%2B%20Spring%20Cloud%202025-6DB33F?logo=springboot&logoColor=white)](pom.xml)
 [![React 19 + TypeScript](https://img.shields.io/badge/Console-React%2019%20%2B%20TypeScript%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
-[![Tests](https://img.shields.io/badge/Tests-79%20Unit%20%2B%2018%20IT%20%2B%208%20Frontend-2EA043)](.github/workflows/ci.yml)
-[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20Line-75.37%25%20(Gateway%2085.00%25%20%C2%B7%20Common%2083.72%25%20%C2%B7%20Ledger%2083.38%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
+[![Tests](https://img.shields.io/badge/Tests-83%20Unit%20%2B%2018%20IT%20%2B%2010%20Frontend-2EA043)](.github/workflows/ci.yml)
+[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20Line-75.55%25%20(Gateway%2085.00%25%20%C2%B7%20Common%2083.72%25%20%C2%B7%20Ledger%2083.38%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![MySQL 8.4 200K Pagination](https://img.shields.io/badge/200K%20Deep%20Pagination-95.2ms%20%E2%86%92%200.05ms-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-2496ED?logo=docker&logoColor=white)](docker/docker-compose.full.yml)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages%20(Interactive)-2563EB?logo=githubpages&logoColor=white)](https://zhe-fang.github.io/QuotaFlow/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -92,9 +93,13 @@ Rather than stopping at a basic reverse proxy, QuotaFlow directly solves ten rea
 
 ---
 
-## Console Previews
+## Console Previews & Live Demo
 
-Captured from a clean local Docker full-stack environment with seeded demo tenants, zero console errors, Swiss Light default + Zinc Dark toggle:
+> **[Launch Interactive Browser Demo](https://zhe-fang.github.io/QuotaFlow/)** (zero-install static preview powered by an in-memory mock interceptor supporting SSE streaming, failover, rollback, top-up, and reconciliation — enable GitHub Pages via *GitHub Actions* in repository Settings).
+
+| End-to-End Interactive Walkthrough (Overview → SSE Stream → Backup Failover → Dark Ledger → Trace Drawer) |
+| :---: |
+| ![QuotaFlow Interactive Demo](docs/assets/quotaflow-demo.gif) |
 
 | Overview Dashboard · Swiss Light (KPIs, P50/P95 Latency, Model Donut & Wallet Reconciliation) |
 | :---: |
@@ -104,6 +109,10 @@ Captured from a clean local Docker full-stack environment with seeded demo tenan
 | :---: |
 | ![QuotaFlow Ledger Dark](docs/assets/console-ledger-dark.png) |
 
+| Prometheus + Grafana Live Observability (`docker/docker-compose.observability.yml` · Real Scraped Metrics) |
+| :---: |
+| ![QuotaFlow Grafana Observability](docs/assets/grafana-observability.png) |
+
 ---
 
 ## Verified Benchmarks & CI Gate
@@ -112,10 +121,10 @@ All numbers are reproducible locally and verified automatically in [GitHub Actio
 
 | Verification Item | Measured Baseline |
 | :--- | :--- |
-| **Automated CI Test Gate** | **79 backend unit + 18 real-middleware ITs (`*IT.java`) + 8 frontend Vitest = 105 passing** (plus ESLint & multi-target Docker builds) |
-| **JaCoCo Merged Line Coverage** | **75.37% overall** (`1,888 / 2,505`; `gateway` **85.00%** · `common` **83.72%** · `ledger` **83.38%** · `billing` **73.56%** · `tenant` **63.24%**, `jacoco:check >= 60%` per module) |
+| **Automated CI Test Gate** | **83 backend unit + 18 real-middleware ITs (`*IT.java`) + 10 frontend Vitest = 111 passing** (plus ESLint & multi-target Docker builds) |
+| **JaCoCo Merged Line Coverage** | **75.55% overall** (`1,941 / 2,569`; `gateway` **85.00%** · `common` **83.72%** · `ledger` **83.38%** · `billing` **73.96%** · `tenant` **63.64%**, `jacoco:check >= 60%` per module) |
 | **MySQL 8.4 Deep Pagination (200K Rows)** | `OFFSET 90,000`: **95.20 ms** (`90,020` rows) → Keyset `id < cursorId`: **0.050 ms** (`40` rows) (**1,904× speedup**) |
-| **Multi-Concurrency Consistency (10 / 25 / 40c)** | Up to **79.78 req/s** (`P95 171 ms` on single-host Docker + mock upstream); **0 micro-USD drift** across every tier |
+| **Route-Cache Optimization (Before → After)** | Billing L1 Caffeine + Pub/Sub invalidation (**99.2% hit rate**, `133 → 1` Feign calls): **40c throughput `67.34 → 91.52 req/s` (+35.9%)**, **P95 `246 → 147 ms` (-40.2%)**, **0 micro-USD drift** |
 | **Production Fault-Injection ITs** | Concurrency-verified: **3+3 disjoint `SKIP LOCKED` Outbox**, **1/6 single `HALF_OPEN` probe**, **SSE `PARTIAL` billing**, **Pub/Sub L1 eviction**, **O(1) TPM bucket**, **DLQ replay** |
 
 > *Honest scope note*: Benchmarks run on single-host Docker + built-in mock upstreams to prove concurrency correctness, SQL query plans, and billing zero-drift; they do not claim multi-region cluster throughput or external LLM network latency.

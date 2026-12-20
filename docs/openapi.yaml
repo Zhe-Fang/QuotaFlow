@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: QuotaFlow API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Multi-tenant OpenAI-compatible AI API Gateway and real-time micro-USD billing platform.
     All external traffic enters via `quotaflow-gateway` (`:8080`).

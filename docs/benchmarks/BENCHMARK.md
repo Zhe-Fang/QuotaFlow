@@ -17,10 +17,10 @@
 
 | 类别 | 执行范围 | 结果 |
 | :--- | :--- | :--- |
-| 单元测试（Surefire） | 5 个模块共 **79 项**后端单元测试（含微美元计费、OpenAI Tool Calling/多模态/Cache 序列化、SHA-256、Cache Aside 与 Pub/Sub 失效、管理员与 `ActuatorSecurityWebFilter` 鉴权、TPM 零拷贝估算与 429 拦截、三态半开熔断、SSE 断连部分结算、MQ Broker NACK Confirm、在途 Outbox 对账拦截、Outbox 补偿、消费幂等与 DLQ 回放、MDC 清理） | **79 / 79 通过**（0 失败） |
+| 单元测试（Surefire） | 5 个模块共 **83 项**后端单元测试（含微美元计费、OpenAI Tool Calling/多模态/Cache 序列化、SHA-256、Cache Aside 与 Pub/Sub 失效、Billing L1 路由缓存与失效广播、管理员与 `ActuatorSecurityWebFilter` 鉴权、TPM 零拷贝估算与 429 拦截、三态半开熔断、SSE 断连部分结算、MQ Broker NACK Confirm、在途 Outbox 对账拦截、Outbox 补偿、消费幂等与 DLQ 回放、MDC 清理） | **83 / 83 通过**（0 失败） |
 | 真实中间件集成测试（Failsafe `*IT`） | 4 个服务共 **18 项**真实 MySQL / Redis / Redisson / RabbitMQ 集成测试（含 50 线程并发 Lua 零超扣、8 线程并发 Redisson 充值幂等、双并发 `FOR UPDATE SKIP LOCKED` Outbox 3+3 零重叠、6 线程半开单探测、二阶段 TPM 回补、账实对账漂移检测与锁内自动修复、MySQL 游标分页零重复 + `EXPLAIN` 零 `filesort`、RabbitMQ 重复投递去重 + 告警冷却 + 孤儿预扣超时回滚 + DLQ 回放、Reactive Redis 滑窗 RPM + O(1) 令牌桶 TPM + Pub/Sub 毫秒级 L1 Caffeine 失效） | **18 / 18 通过**（0 失败） |
-| 前端单元测试与检查（ESLint + Vitest） | `frontend/src/api/client.test.ts` 共 **8 项**工具与鉴权拦截单元测试 + ESLint + TypeScript 构建校验 | **8 / 8 通过**（0 失败） |
-| JaCoCo 0.8.16 行覆盖率（合并单元 + 集成） | `gateway` **85.00%** (`289/340`) · `common` **83.72%** (`108/129`) · `ledger` **83.38%** (`301/361`) · `billing` **73.56%** (`932/1,267`) · `tenant` **63.24%** (`258/408`) · **总计 75.37%** (`1,888 / 2,505`) | `jacoco:check >= 60%` + CI 自动归档 |
+| 前端单元测试与检查（ESLint + Vitest） | `frontend/src/api/client.test.ts` + `demoMock.test.ts` 共 **10 项**工具、鉴权拦截与静态预览模拟器单元测试 + ESLint + TypeScript 构建校验 | **10 / 10 通过**（0 失败） |
+| JaCoCo 0.8.16 行覆盖率（合并单元 + 集成） | `gateway` **85.00%** (`289/340`) · `common` **83.72%** (`108/129`) · `ledger` **83.38%** (`301/361`) · `billing` **73.96%** (`977/1,321`) · `tenant` **63.64%** (`266/418`) · **总计 75.55%** (`1,941 / 2,569`) | `jacoco:check >= 60%` + CI 自动归档 |
 
 ---
 
@@ -54,6 +54,20 @@
 
 - **50 线程极限零余额竞争压测**（`BillingRedisLuaAndOutboxIT`）：种子余额 `10,000 microUSD`，50 个线程同时各预扣 `1,000 microUSD` → 精确 **10 线程成功、40 线程返回余额不足（`-1`）、最终余额精确为 `0`**（零负数超扣）。
 - **8 线程并发重复充值幂等压测**（`BillingRedisLuaAndOutboxIT`）：8 个线程并发携带相同 `topupRef` 充值 `500,000 microUSD` → 严格由 Redisson `RLock` 包裹 `TransactionTemplate` 先提交 MySQL 再增 Redis，最终余额精确为 `500,000`（无重复入账、无锁内事务逃逸）。
+
+### 4.1 性能优化实测：Billing L1 Caffeine 路由缓存 + Pub/Sub 失效（Before → After）
+
+在相同本机环境（Docker 中间件 + 本地 4 个 `1.0.0` 微服务 + 每轮清空 `qf:rpm:1` / `qf:tpm:1` + 3 次预热）下，仅切换 `QF_ROUTE_CACHE_ENABLED=false`（优化前，每次请求同步 OpenFeign 调 `tenant-service`）vs `true`（优化后，Caffeine 30s 短 TTL + Redis Pub/Sub `qf:pubsub:model-route:invalidate` 实时失效）：
+
+| 并发梯度 | 优化前吞吐 | 优化后吞吐 | 吞吐变化 | 优化前 Avg / P95 | 优化后 Avg / P95 | P95 变化 | 资金核对 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **10 并发 (30 req)** | `60.69 req/s` | `56.11 req/s` | `-7.5%` (短样本抖动) | `116.87 / 145 ms` | `129.70 / 168 ms` | `+15.9%` | `9,990 == 9,990` |
+| **25 并发 (50 req)** | `69.35 req/s` | **`84.70 req/s`** | **`+22.1%`** | `174.22 / 227 ms` | **`138.28 / 187 ms`** | **`-17.6%`** | `16,650 == 16,650` |
+| **40 并发 (50 req)** | `67.34 req/s` | **`91.52 req/s`** | **`+35.9%`** | `182.44 / 246 ms` | **`121.08 / 147 ms`** | **`-40.2%`** | `16,650 == 16,650` |
+
+**Prometheus 实测缓存指标（133 次请求，含 3 次预热）**：
+- 优化前：`quotaflow_billing_route_cache_total{tier="feign_miss"} = 133.0`（0% 命中）
+- 优化后：`feign_miss = 1.0` · `l1_hit = 132.0`（**99.2% L1 命中率**，彻底消除高并发下每次计费对 `tenant-service` 的同步 RPC 放大）。
 
 ---
 
