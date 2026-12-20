@@ -2,7 +2,7 @@
 
 # QuotaFlow
 
-**Multi-Tenant AI API Gateway & Real-Time Micro-USD Billing Microservices**
+**Multi-tenant OpenAI-compatible AI API gateway & real-time micro-USD billing**
 
 Two-phase Redis Lua billing · SSE partial metering · Outbox & DLX recovery · Keyset ledger
 
@@ -15,86 +15,81 @@ Two-phase Redis Lua billing · SSE partial metering · Outbox & DLX recovery · 
 
 **English** | [简体中文](README.zh-CN.md)
 
-[Architecture](#system-architecture) · [Why This Design](#why-this-design) · [Console Previews](#console-previews) · [Verified Benchmarks](#verified-benchmarks--ci-gate) · [Quick Start](#quick-start) · [Documentation](#repository-layout--documentation)
+[End-to-end demo](#end-to-end-demo) · [How a request flows](#how-a-request-flows) · [Console & observability](#console--observability) · [Benchmarks](#verified-benchmarks--ci-gate) · [Quick start](#quick-start)
 
 </div>
 
 ---
 
-> **Overview**: An OpenAI-compatible, multi-tenant AI API gateway and real-time billing platform built with Java 21 and Spring Cloud microservices. Any OpenAI SDK client switches `base_url` and `api_key` in **2 lines of code** to gain centralized API key auth, sliding-window RPM rate limiting, zero-overdraw atomic micro-USD metering (JSON + SSE `stream=true`), circuit-broken multi-channel failover, outbox-backed immutable ledgers, keyset deep pagination, and deterministic wallet-vs-ledger reconciliation.
+![QuotaFlow interactive walkthrough: overview dashboard, SSE stream, backup failover, dark ledger, and trace inspector](docs/assets/quotaflow-demo.gif)
+
+**Point any OpenAI SDK client at QuotaFlow in 2 lines of code** to centralize API key auth, RPM+TPM rate limiting, atomic micro-USD reservation & exact token settlement (JSON + SSE `stream=true`), circuit-broken channel failover, and auditable ledgers across **4 Spring Boot microservices + 1 React 19 console**.
+
+## End-to-end demo
+
+The recording above was captured from a live local stack (`quotaflow-gateway` + 3 backend services + MySQL 8.4 + Redis 7.4 + RabbitMQ 3.13 + Nacos 2.4) with built-in mock upstreams.
+
+| Step | View | What to check |
+| :--- | :--- | :--- |
+| 1 | Overview (Swiss Light) | Real-time KPIs, P50/P95 latency distribution, model breakdown, and Redis-vs-MySQL wallet snapshots |
+| 2 | Playground (`stream=true`) | Live SSE streaming with `stream_options.include_usage` and instant micro-USD billing receipt |
+| 3 | Primary → Backup Failover | `[SIMULATE_PRIMARY_FAIL]` switches transparently to `mock-backup` with HTTP `200` |
+| 4 | Usage Ledger (Zinc Dark) | Keyset cursor pagination (`id < cursorId`) avoiding deep `OFFSET` scans and `COUNT(*)` |
+| 5 | Trace Inspector Drawer | Exact `Reserve → Actual → Refund` breakdown (`$0.000795 → $0.000339`, refund `+$0.000456`) |
 
 ---
 
-## System Architecture
+## How a request flows
 
 Cleanly scoped to **1 shared contract module + 4 Spring Boot microservices** with strict **Database-per-Service** isolation (3 Flyway-managed MySQL 8.4 schemas):
 
 ```mermaid
 flowchart TB
     Client["OpenAI SDK / AI Agents / Web Console"]
-    Gateway["quotaflow-gateway (:8080)<br/>Caffeine L1 + Redis L2 Pub/Sub · Lua RPM + TPM · Anti-Spoof · Prometheus"]
-    Tenant["quotaflow-tenant-service (:8081)<br/>Tenants · SHA-256 Keys · Pub/Sub Eviction · Pricing · Channels · Virtual Threads"]
-    Billing["quotaflow-billing-service (:8082)<br/>Lua Reserve/Settle · SSE Partial Billing · 3-State Breaker · SKIP LOCKED Outbox · Virtual Threads"]
-    Ledger["quotaflow-ledger-service (:8083)<br/>Dual-Idempotent Consumer · Keyset Pagination · DLQ Replay · Delay Rollback · MDC"]
+    Gateway["quotaflow-gateway (:8080)<br/>L1 Caffeine + L2 Redis Pub/Sub · RPM + TPM · Actuator WebFilter"]
+    Tenant["quotaflow-tenant-service (:8081)<br/>Tenants · SHA-256 Keys · Pricing · Channels"]
+    Billing["quotaflow-billing-service (:8082)<br/>Lua Reserve/Settle · SSE Partial Billing · 3-State Breaker · SKIP LOCKED Outbox"]
+    Ledger["quotaflow-ledger-service (:8083)<br/>Dual-Idempotent Consumer · Keyset Pagination · DLQ Replay · Delay Rollback"]
     Upstream["Upstream LLM Channels<br/>Built-in Mock Primary/Backup · Any OpenAI-Compatible Endpoint"]
 
-    Redis[("Redis 7.4<br/>Atomic Lua Balances · ZSET RPM · Cooldown")]
-    MQ[["RabbitMQ 3.13<br/>Usage Topic · TTL+DLX Delay Queue · DLQ"]]
-    MySQL[("MySQL 8.4 (3 Schemas)<br/>quotaflow_tenant · quotaflow_billing · quotaflow_ledger")]
-    Nacos(("Nacos 2.4<br/>Service Discovery"))
+    Redis[("Redis 7.4")]
+    MQ[["RabbitMQ 3.13"]]
+    MySQL[("MySQL 8.4 (3 Schemas)")]
+    Nacos(("Nacos 2.4"))
 
     Client -->|"POST /v1/chat/completions<br/>GET /v1/models"| Gateway
-    Gateway -.->|"Cache Miss / WebClient"| Tenant
+    Gateway -.->|"Cache Miss / Pub/Sub"| Tenant
     Gateway -->|"lb://quotaflow-billing-service"| Billing
-    Billing -->|"OpenFeign Route/Pricing"| Tenant
-    Billing -->|"OpenFeign Ledger Totals"| Ledger
+    Billing -->|"L1 Route Cache / OpenFeign"| Tenant
+    Billing -->|"OpenFeign Totals"| Ledger
     Billing -->|"Healthy-First Failover"| Upstream
 
     Gateway <--> Redis
     Tenant <--> Redis
     Billing <--> Redis
     Ledger <--> Redis
-
-    Billing -->|"Outbox UsageSettledEvent<br/>+ 180s Delay Rollback Guard"| MQ
+    Billing -->|"Outbox + 180s Delay Guard"| MQ
     MQ -->|"Manual ACK + DLQ"| Ledger
-
-    Tenant --> MySQL
-    Billing --> MySQL
-    Ledger --> MySQL
-    Gateway -.-> Nacos
-    Tenant -.-> Nacos
-    Billing -.-> Nacos
-    Ledger -.-> Nacos
+    Tenant & Billing & Ledger --> MySQL
+    Gateway & Tenant & Billing & Ledger -.-> Nacos
 ```
 
-> Full service boundaries, sequence diagram, Lua scripts, and schema design: [docs/architecture.md](docs/architecture.md) · OpenAPI 3.0 spec: [docs/openapi.yaml](docs/openapi.yaml) · ADRs & bottleneck analysis: [docs/design-decisions.md](docs/design-decisions.md).
+Following one `POST /v1/chat/completions` call end to end:
+
+1. **Edge Auth & Dual Limiting (`gateway`)**: Validates Bearer API keys via **Caffeine L1 → Redis L2 → Tenant L3** (sub-second L1 eviction on revoke via Redis Pub/Sub), strips spoofable headers, and enforces atomic Redis Lua **RPM** (ZSET sliding window) + **TPM** (O(1) token bucket). Local `/actuator/health` stays public while `/actuator/prometheus` and other actuator endpoints are protected by `ActuatorSecurityWebFilter`.
+2. **Route Lookup & Two-Phase Reserve (`billing`)**: Resolves model pricing and healthy upstream channels via a **30s L1 Caffeine route cache** (invalidated via Pub/Sub on pricing/channel commits), pre-deducts estimated integer `long` micro-USD atomically with `quota_reserve.lua` (cold cache hydrates under Redisson `RLock` minus active holds), and schedules a **180s RabbitMQ TTL+DLX** rollback guard against mid-flight crashes.
+3. **Resilient Upstream Call & SSE Partial Metering (`billing`)**: A Redis **3-state circuit breaker** (`CLOSED → OPEN → HALF_OPEN` with `SET NX EX` single-probe lease) fails over pre-first-byte errors to backup channels or rolls back fully. On mid-stream client disconnects during SSE, delivered tokens are settled as `PARTIAL` without penalizing upstream channel health.
+4. **Atomic Settlement & Outbox Relay (`billing` → `MQ`)**: `quota_settle.lua` reconciles reserved vs. actual cost (allowing bounded post-settlement debt when `actual > reserved` or on late post-timeout completion `SETTLED_LATE`, so real upstream spend is never silently dropped while subsequent calls are blocked at reserve time). A 2-phase `FOR UPDATE SKIP LOCKED` Outbox relay claims `PROCESSING` leases and publishes with Broker Confirms.
+5. **Dual-Idempotent Ledger & Reconciliation (`ledger`)**: Manual-ACK consumers deduplicate via Redis `SET NX` (rolled back on transient DB failure) + MySQL `uk_request_id`, serve O(log N) **keyset cursor pagination**, support safe **DLQ replay**, and feed deterministic OpenFeign wallet-vs-ledger reconciliation.
+
+> **Known engineering boundaries (documented honestly in [docs/design-decisions.md](docs/design-decisions.md))**:
+> - Concurrent **reservation** guarantees zero overdraw at admission (`402` once balance is exhausted), whereas **settlement** can briefly turn negative on overrun or `SETTLED_LATE` compensation (ADR-001).
+> - Execution follows `Redis settle → MySQL INSERT billing_outbox → RabbitMQ`: Transactional Outbox guarantees reliable MySQL→MQ delivery, while a crash *between* Redis and MySQL remains a cross-store window handled via reconciliation (ADR-007).
+> - Full sequence diagram, schemas, and API contract: [docs/architecture.md](docs/architecture.md) · [docs/openapi.yaml](docs/openapi.yaml).
 
 ---
 
-## Why This Design?
-
-Rather than stopping at a basic reverse proxy, QuotaFlow directly solves ten real-world production failure modes of multi-tenant LLM gateways with verifiable implementations and real-middleware integration tests:
-
-| Production Failure Mode | Typical Single-Process / Naive Proxy | QuotaFlow Implementation & Verified Result |
-| :--- | :--- | :--- |
-| **Concurrent overdraw & float rounding drift** | Read-modify-write balance in app memory with `double` USD math | Exact integer `long` micro-USD (`1 USD = 1,000,000`) + 3 atomic Redis Lua scripts (`reserve` → `settle` → `rollback`); **50 concurrent threads** competing for 10 units yield **exactly 10 OK / 40 insufficient / final balance `0`** |
-| **SSE mid-stream disconnect free-riding & thread starvation** | Client aborts after 2K streamed tokens → proxy catches `IOException` and refunds 100%, tripping channel circuit breaker; long SSE holds exhaust Tomcat's 200-thread pool | Distinguishes pre-first-byte upstream errors (failover/full rollback) from mid-stream client aborts (`ClientDisconnectDuringStreamException` → **`PARTIAL` settlement** of delivered tokens without penalizing upstream health); **Java 21 Virtual Threads** + shared pooled `HttpClient` isolate long SSE streams |
-| **Multi-pod Outbox duplicate dispatch & InnoDB lock amplification** | Multiple replicas poll the same `PENDING` rows concurrently; `OR`/`ORDER BY id` triggers `Using filesort` locking all matching rows before `LIMIT` | 2-phase Claim (`PROCESSING` + 30s lease) via `FORCE INDEX (idx_outbox_status_retry)` + **`FOR UPDATE SKIP LOCKED`** matching `(status, next_retry_at, id)` order; verified **3+3 disjoint claims** across overlapping InnoDB transactions with zero blocking + safe DLQ replay endpoint |
-| **Circuit-breaker recovery thundering herd** | Cooldown TTL expires → 100 concurrent requests stampede a half-dead upstream simultaneously | Distributed 3-state circuit breaker (`CLOSED → OPEN → HALF_OPEN`) using Redis `SET NX EX` single-probe lease + exponential backoff cooldown (`30s → 60s → 120s → 240s → 300s`); **6 concurrent threads in `HALF_OPEN`** yield **exactly 1 probe / 5 fast failovers** |
-| **LLM burst bypasses RPM-only limits & hot-key Redis pressure** | A single 80K-token Agent prompt blows past RPM-only limits; every request hits Redis over network RTT | **Two-stage RPM (Lua ZSET sliding window) + TPM (Lua O(1) token bucket)** — zero-copy `Content-Length` edge admission + exact post-settlement `completion_tokens` deduction; **Caffeine L1 (jittered TTL) + Redis L2 + Redis Pub/Sub** key-revocation broadcast (<500ms cross-pod L1 eviction) |
-| **Lock-before-commit race on concurrent top-ups** | `@Transactional` wraps Redisson `RLock`, releasing the lock before MySQL commits | Redisson `RLock` strictly wraps programmatic `TransactionTemplate` (MySQL commits *before* Redis increments and lock releases) + unique `topup_ref`; verified under **8-thread concurrent duplicate top-up IT** |
-| **Orphaned frozen quota on mid-flight crash** | Process crashes during upstream LLM call; reserved budget is leaked forever | Every reservation publishes a `ReserveTimeoutEvent` into a RabbitMQ **TTL + DLX delay queue (180s)**; `ReserveTimeoutConsumer` runs shared `quota_rollback.lua` (`ROLLED_BACK_TIMEOUT`) to refund any unsettled lock |
-| **Deep-offset pagination slowdown on audit ledgers** | `ORDER BY occurred_at DESC LIMIT 20 OFFSET 90000` scans & discards 90K rows + runs `COUNT(*)` | Composite Flyway V2 indexes `(tenant_id, id DESC)` + **Keyset cursor pagination** (`id < cursorId`, `limit+1` `hasMore`); MySQL 8.4 `EXPLAIN ANALYZE` on **200K interleaved rows** drops `OFFSET 90K` from **95.20 ms (90,020 rows) → 0.050 ms (40 rows) — 1,904× faster** |
-| **Redis AOF loss / hot-cold balance drift** | Hot Redis balance diverges silently from durable MySQL ledgers | Scheduled Redis→MySQL checkpointing + `POST /api/billing/wallets/{id}/reconcile?autoRepair=true` verifying `totalTopup - ledgerTotalCost` via OpenFeign and repairing both MySQL & Redis atomically under Redisson lock |
-| **Blind production debugging across async services** | No unified trace ID across HTTP/Feign/MQ logs or business Golden Signal metrics | End-to-end **SLF4J MDC** (`requestId`, `tenantId`) across Gateway → OpenFeign → Billing → RabbitMQ headers → Ledger + hardened **`/actuator/prometheus`** Golden Signals + ready-to-run **Prometheus & Grafana** observability stack (`docker/docker-compose.observability.yml`) |
-
----
-
-## Console Previews
-
-| End-to-End Interactive Walkthrough (Overview → SSE Stream → Backup Failover → Dark Ledger → Trace Drawer) |
-| :---: |
-| ![QuotaFlow Interactive Demo](docs/assets/quotaflow-demo.gif) |
+## Console & observability
 
 | Overview Dashboard · Swiss Light (KPIs, P50/P95 Latency, Model Donut & Wallet Reconciliation) |
 | :---: |
@@ -110,9 +105,9 @@ Rather than stopping at a basic reverse proxy, QuotaFlow directly solves ten rea
 
 ---
 
-## Verified Benchmarks & CI Gate
+## Verified benchmarks & CI gate
 
-All numbers are reproducible locally and verified automatically in [GitHub Actions CI](.github/workflows/ci.yml) against real `mysql:8.4`, `redis:7.4-alpine`, and `rabbitmq:3.13-alpine` service containers. Full tables and raw `EXPLAIN ANALYZE` output live in [docs/benchmarks/BENCHMARK.md](docs/benchmarks/BENCHMARK.md):
+All metrics are reproducible locally and verified in [GitHub Actions CI](.github/workflows/ci.yml) against real `mysql:8.4`, `redis:7.4-alpine`, and `rabbitmq:3.13-alpine` containers. Full tables and raw `EXPLAIN ANALYZE` plans live in [docs/benchmarks/BENCHMARK.md](docs/benchmarks/BENCHMARK.md).
 
 | Verification Item | Measured Baseline |
 | :--- | :--- |
@@ -120,15 +115,15 @@ All numbers are reproducible locally and verified automatically in [GitHub Actio
 | **JaCoCo Merged Line Coverage** | **75.55% overall** (`1,941 / 2,569`; `gateway` **85.00%** · `common` **83.72%** · `ledger` **83.38%** · `billing` **73.96%** · `tenant` **63.64%**, `jacoco:check >= 60%` per module) |
 | **MySQL 8.4 Deep Pagination (200K Rows)** | `OFFSET 90,000`: **95.20 ms** (`90,020` rows) → Keyset `id < cursorId`: **0.050 ms** (`40` rows) (**1,904× speedup**) |
 | **Route-Cache Optimization (Before → After)** | Billing L1 Caffeine + Pub/Sub invalidation (**99.2% hit rate**, `133 → 1` Feign calls): **40c throughput `67.34 → 91.52 req/s` (+35.9%)**, **P95 `246 → 147 ms` (-40.2%)**, **0 micro-USD drift** |
-| **Production Fault-Injection ITs** | Concurrency-verified: **3+3 disjoint `SKIP LOCKED` Outbox**, **1/6 single `HALF_OPEN` probe**, **SSE `PARTIAL` billing**, **Pub/Sub L1 eviction**, **O(1) TPM bucket**, **DLQ replay** |
+| **Fault-Injection & Concurrency ITs** | **50-thread Lua reserve** (`10 OK / 40 insufficient / balance 0`), **8-thread Redisson top-up idempotency**, **3+3 disjoint `SKIP LOCKED` Outbox**, **1/6 single `HALF_OPEN` probe**, **SSE `PARTIAL` billing**, **Pub/Sub L1 eviction**, **O(1) TPM bucket**, **DLQ replay** |
 
-> *Honest scope note*: Benchmarks run on single-host Docker + built-in mock upstreams to prove concurrency correctness, SQL query plans, and billing zero-drift; they do not claim multi-region cluster throughput or external LLM network latency.
+> *Scope note*: Benchmarks run on single-host Docker + built-in mock upstreams to verify concurrency correctness, SQL query plans, and billing drift; they do not represent multi-region throughput or external LLM network latency.
 
 ---
 
-## Quick Start
+## Quick start
 
-### Option 1: Full-Stack Docker Compose (No Local JDK Required)
+### Option 1: Full-stack Docker Compose
 
 ```bash
 docker compose -f docker/docker-compose.yml -f docker/docker-compose.full.yml up --build -d
@@ -139,58 +134,40 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.full.yml -f
 
 On macOS / Linux, a root [Makefile](Makefile) wraps common tasks (`make up`, `make up-observability`, `make verify`, `make e2e`, `make frontend-check`, `make demo`).
 
-### Option 2: Local Dev Stack (JDK 21+ & Docker Desktop)
+### Option 2: Local dev stack (JDK 21+ & Docker Desktop)
 
-> MySQL maps to host port **`3307`** so it never collides with an existing local MySQL on `3306`. Maven Wrapper (`mvnw` / `mvnw.cmd`) is bundled.
+> MySQL maps to host port **`3307`** to avoid conflicting with a local MySQL on `3306`. Maven Wrapper (`mvnw` / `mvnw.cmd`) is bundled.
 
 ```powershell
-# 1. Start MySQL 8.4, Redis 7.4, RabbitMQ 3.13, and Nacos 2.4
 .\scripts\start-infra.ps1
-
-# 2. Build and start all 4 microservices
 .\scripts\start-services.ps1
 ```
 
-Once running:
-- **Web Console**: `http://localhost:8080/` (default local admin token: `qf_admin_local_2026`, configurable via `QF_ADMIN_TOKEN` in [`.env.example`](.env.example))
-- **Grafana / Prometheus** (when using observability overlay): `http://localhost:3000/` (`admin` / `quotaflow_grafana`, anonymous Viewer enabled) · `http://localhost:9090/`
-- **Nacos Console**: `http://localhost:8848/nacos`
-- **RabbitMQ Management**: `http://localhost:15672` (`quotaflow` / `quotaflow_mq_pass`)
+Endpoints once running:
+- **Web Console**: `http://localhost:8080/` (default local admin token: `qf_admin_local_2026`, see [`.env.example`](.env.example))
+- **Grafana / Prometheus** (observability overlay): `http://localhost:3000/` (`admin` / `quotaflow_grafana`, anonymous Viewer enabled) · `http://localhost:9090/`
+- **Nacos / RabbitMQ**: `http://localhost:8848/nacos` · `http://localhost:15672` (`quotaflow` / `quotaflow_mq_pass`)
 
-### Reproducible Verification & Benchmarks
+### Reproducible verification
 
 ```powershell
-# Full unit + real-middleware integration suite + JaCoCo coverage
-.\mvnw.cmd verify -Pintegration-tests -B
-
-# End-to-end verification (PowerShell or Bash)
-.\scripts\verify-e2e.ps1
-# macOS / Linux: bash ./scripts/verify-e2e.sh
-
-# 200K-row MySQL 8.4 deep-pagination benchmark (OFFSET vs Keyset + EXPLAIN ANALYZE, auto-cleans synthetic rows)
-.\scripts\bench-deep-pagination.ps1
-
-# Multi-concurrency zero-drift load test
+.\mvnw.cmd verify -Pintegration-tests -B     # Unit + real-middleware ITs + JaCoCo gate
+.\scripts\verify-e2e.ps1                     # Or on macOS/Linux: bash ./scripts/verify-e2e.sh
+.\scripts\bench-deep-pagination.ps1          # 200K-row MySQL 8.4 OFFSET vs Keyset benchmark
 .\scripts\load-test.ps1 -Requests 50 -Concurrency 25
-
-# Python OpenAI SDK client demo (includes SSE stream=true & failover check)
 python .\examples\openai_client_demo.py
 ```
 
-### 2-Line Drop-In OpenAI SDK Integration
+### 2-line OpenAI SDK integration
 
-Built-in zero-cost demo accounts:
+Built-in demo accounts:
 - **Tenant #1** (`60 RPM`, `$10.00` seed): `qf_live_datapilot_demo_key_2026`
-- **Tenant #2** (`5 RPM`, `$0.50` seed, for instant `429` & low-balance testing): `qf_live_demolab_rate_test_2026`
+- **Tenant #2** (`5 RPM`, `$0.50` seed, for `429` & low-balance testing): `qf_live_demolab_rate_test_2026`
 
 ```python
 from openai import OpenAI
 
-client = OpenAI(
-    base_url="http://localhost:8080/v1",
-    api_key="qf_live_datapilot_demo_key_2026",
-)
-
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="qf_live_datapilot_demo_key_2026")
 resp = client.chat.completions.create(
     model="gpt-6.1-sol",
     messages=[{"role": "user", "content": "Analyze Q4 revenue anomaly"}],
@@ -199,9 +176,9 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-### Works with DataPilot
+### Companion project: DataPilot (protocol-compatible config)
 
-QuotaFlow serves directly as the multi-tenant LLM gateway and real-time billing layer for its companion agent project **[DataPilot](https://github.com/Zhe-Fang/DataPilot)** (a local-first data analysis agent with Tool Calling and Prompt Cache reporting). Point DataPilot's `.env` at your running QuotaFlow gateway:
+QuotaFlow is designed to pair with **[DataPilot](https://github.com/Zhe-Fang/DataPilot)** (a local-first data analysis agent with Tool Calling and Prompt Cache reporting). Example `.env` configuration to point DataPilot at a local QuotaFlow gateway:
 
 ```env
 AGENT_LLM_ENABLED=true
@@ -210,33 +187,33 @@ AGENT_LLM_API_KEY=qf_live_datapilot_demo_key_2026
 AGENT_LLM_MODEL=deepseek-flash
 ```
 
+> *Integration note*: QuotaFlow ships with built-in `mock://` upstreams by default, and DataPilot treats unpriced `localhost` endpoints as free unless `AGENT_LLM_INPUT_PRICE_PER_1M_USD` and `AGENT_LLM_OUTPUT_PRICE_PER_1M_USD` are explicitly configured. To run real paid/live agent workloads end to end, register a live OpenAI-compatible upstream channel in QuotaFlow's console.
+
 ---
 
-## Repository Layout & Documentation
+## Repository layout & documentation
 
 ```text
 QuotaFlow/
-├── quotaflow-common/           # Shared contracts, MicroUsd integer math, SHA-256 key hash, OpenAI DTOs
-├── quotaflow-gateway/          # Spring Cloud Gateway: API Key & Admin Token auth, Lua ZSET RPM limiter, Web Console
-├── quotaflow-tenant-service/   # Tenants, hashed API Keys, model pricing, upstream channels, Cache Aside + __NULL__ guard
-├── quotaflow-billing-service/  # 2-phase Redis Lua billing, SSE proxy, circuit cooldown, Outbox relay, Redisson reconcile
-├── quotaflow-ledger-service/   # Dual-idempotent RabbitMQ consumer, TTL+DLX delay rollback, Keyset deep-paging ledger
-├── frontend/                   # React 19 + TypeScript + Vite console (builds into gateway static resources)
+├── quotaflow-common/           # Contracts, MicroUsd integer math, SHA-256 hash, shared Lua scripts
+├── quotaflow-gateway/          # Spring Cloud Gateway: ActuatorWebFilter, L1/L2 auth, Lua RPM/TPM limiter
+├── quotaflow-tenant-service/   # Tenants, hashed API keys, model pricing, channels & Pub/Sub broadcasts
+├── quotaflow-billing-service/  # L1 route cache, 2-phase Lua billing, SSE proxy, breaker, SKIP LOCKED outbox
+├── quotaflow-ledger-service/   # Dual-idempotent MQ consumer, 180s TTL+DLX rollback, keyset ledger & DLQ
+├── frontend/                   # React 19 + TypeScript + Vite console (ESLint + Vitest + local demo mode)
 ├── docker/                     # Middleware, full-stack & Prometheus/Grafana observability overlays
 ├── scripts/                    # Lifecycle, E2E (PowerShell + Bash), load test & 200K pagination scripts
 ├── examples/                   # OpenAI-compatible Python client demo (JSON + SSE)
-├── Dockerfile                  # Multi-target build (backend without frontend overhead + gateway)
-├── Makefile                    # Cross-platform shortcuts for Docker, Maven, E2E & frontend checks
-├── CHANGELOG.md                # Release notes starting at v1.0.0
+├── Dockerfile                  # Multi-target build (backend + gateway)
+├── Makefile                    # Cross-platform shortcuts
+├── CHANGELOG.md                # Release notes
 └── docs/
-    ├── architecture.md               # Service boundaries, sequence diagram & DB isolation
-    ├── design-decisions.md           # ADRs & single-host load-test bottleneck analysis
-    ├── openapi.yaml                  # OpenAPI 3.0.3 contract specification
-    ├── benchmarks/BENCHMARK.md       # Verified load test, 200K SQL EXPLAIN ANALYZE & coverage report
-    └── assets/                       # Console UI preview screenshots
+    ├── architecture.md         # Sequence diagram, service boundaries & DB isolation
+    ├── design-decisions.md     # ADRs (incl. ADR-007 consistency window) & bottleneck analysis
+    ├── openapi.yaml            # OpenAPI 3.0.3 API specification
+    ├── benchmarks/BENCHMARK.md # Load test, route-cache Before/After, 200K SQL & coverage report
+    └── assets/                 # Demo GIF, console previews & Grafana screenshot
 ```
-
----
 
 ## License
 

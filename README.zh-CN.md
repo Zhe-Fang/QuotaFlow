@@ -2,7 +2,7 @@
 
 # QuotaFlow
 
-**多租户 AI API 网关 · 实时微美元计量计费微服务底座**
+**多租户 OpenAI 兼容 AI API 网关与实时微美元计量计费平台**
 
 Redis Lua 两阶段计费 · SSE 断连按实结算 · Outbox 可靠账本 · Keyset 深分页
 
@@ -15,86 +15,81 @@ Redis Lua 两阶段计费 · SSE 断连按实结算 · Outbox 可靠账本 · Ke
 
 [English](README.md) | **简体中文**
 
-[系统架构](#系统架构) · [为什么这样设计](#为什么这样设计) · [控制台预览](#控制台预览) · [实测基准与 CI 门禁](#实测基准与-ci-门禁) · [快速启动](#快速启动) · [目录与文档](#仓库目录与文档导航)
+[端到端演示](#端到端演示) · [一次请求怎么流转](#一次请求怎么流转) · [控制台与监控](#控制台与可观测性) · [实测基准](#实测基准与-ci-门禁) · [快速启动](#快速启动)
 
 </div>
 
 ---
 
-> **项目概览**：面向多租户大模型调用的 OpenAI 兼容 API 网关与实时计量计费微服务系统。任何兼容 OpenAI 协议的客户端只需修改 `base_url` 与 `api_key`（**2 行代码零侵入接入**），即可获得统一鉴权、滑动窗口限流、零超支微美元原子计费（JSON + SSE `stream=true`）、熔断式多渠道故障切换、Outbox 不可变账本、Keyset 深分页与账实自动校准能力。
+![QuotaFlow 全链路演示：总览仪表盘、SSE 流式调用、主备切流、暗色账本与请求明细抽屉](docs/assets/quotaflow-demo.gif)
+
+**只需修改 2 行代码**，任何兼容 OpenAI 协议的客户端即可接入 QuotaFlow，获得统一 API Key 鉴权、RPM+TPM 双维限流、并发预扣零超扣与按实结算的微美元计费（JSON + SSE `stream=true`）、三态熔断故障切换与不可变账本（**4 个 Spring Boot 微服务 + 1 个 React 19 控制台**）。
+
+## 端到端演示
+
+上方动图截取自本地真实全栈环境（`quotaflow-gateway` + 3 个后端微服务 + MySQL 8.4 + Redis 7.4 + RabbitMQ 3.13 + Nacos 2.4，内置 Mock 上游）。
+
+| 步骤 | 画面 | 重点观察 |
+| :--- | :--- | :--- |
+| 1 | 总览仪表盘（浅色） | 实时 KPI、主备 P50/P95 延迟分布、模型占比与 Redis/MySQL 钱包快照 |
+| 2 | Playground（`stream=true`） | 流式 SSE 输出（含 `stream_options.include_usage`）与实时微美元扣费回执 |
+| 3 | 主备故障切换 | `[SIMULATE_PRIMARY_FAIL]` 自动切至 `mock-backup`，调用方无感返回 HTTP `200` |
+| 4 | 调用账本（深色） | Keyset 游标分页（`id < cursorId`），避免深 `OFFSET` 回表与 `COUNT(*)` |
+| 5 | 请求明细抽屉 | 完整展示「预扣 → 实扣 → 退还」（`$0.000795 → $0.000339`，退还 `+$0.000456`） |
 
 ---
 
-## 系统架构
+## 一次请求怎么流转
 
 整体克制在 **1 个公共契约模块 + 4 个核心微服务**，严格采用 **Database-per-Service** 三库隔离（3 套 Flyway 版本化 MySQL 8.4 Schema）：
 
 ```mermaid
 flowchart TB
     Client["OpenAI SDK / AI 应用 / Web 控制台"]
-    Gateway["quotaflow-gateway (:8080)<br/>Caffeine L1 + Redis L2 Pub/Sub · Lua RPM + TPM · 防伪造头 · Prometheus"]
-    Tenant["quotaflow-tenant-service (:8081)<br/>租户 · Key(SHA-256) · Pub/Sub 失效广播 · 定价 · 渠道 · 虚拟线程"]
-    Billing["quotaflow-billing-service (:8082)<br/>Lua 预扣/结算 · SSE 断连部分计费 · 三态熔断 · SKIP LOCKED Outbox · 虚拟线程"]
-    Ledger["quotaflow-ledger-service (:8083)<br/>双层幂等消费 · Keyset 分页 · DLQ 安全回放 · 延迟回滚 · MDC 链路"]
-    Upstream["Upstream LLM Channels<br/>内置 Mock 主备渠道 · 任意 OpenAI 兼容上游"]
+    Gateway["quotaflow-gateway (:8080)<br/>L1 Caffeine + L2 Redis Pub/Sub · RPM + TPM · Actuator WebFilter"]
+    Tenant["quotaflow-tenant-service (:8081)<br/>租户 · SHA-256 Key · 模型定价 · 上游渠道"]
+    Billing["quotaflow-billing-service (:8082)<br/>Lua 预扣/结算 · SSE 按实结算 · 三态熔断 · SKIP LOCKED Outbox"]
+    Ledger["quotaflow-ledger-service (:8083)<br/>双层幂等消费 · Keyset 分页 · DLQ 回放 · 延迟回滚"]
+    Upstream["上游大模型渠道<br/>内置 Mock 主备 · 任意 OpenAI 兼容端点"]
 
-    Redis[("Redis 7.4<br/>Lua 原子账本 · ZSET 限流 · 熔断冷却")]
-    MQ[["RabbitMQ 3.13<br/>Usage Topic · TTL+DLX 延迟队列 · DLQ"]]
-    MySQL[("MySQL 8.4 (3 Schemas)<br/>quotaflow_tenant · quotaflow_billing · quotaflow_ledger")]
-    Nacos(("Nacos 2.4<br/>服务注册与发现"))
+    Redis[("Redis 7.4")]
+    MQ[["RabbitMQ 3.13"]]
+    MySQL[("MySQL 8.4 (3 Schemas)")]
+    Nacos(("Nacos 2.4"))
 
     Client -->|"POST /v1/chat/completions<br/>GET /v1/models"| Gateway
-    Gateway -.->|"Cache Miss / WebClient"| Tenant
+    Gateway -.->|"Cache Miss / Pub/Sub"| Tenant
     Gateway -->|"lb://quotaflow-billing-service"| Billing
-    Billing -->|"OpenFeign 路由/定价"| Tenant
+    Billing -->|"L1 路由缓存 / OpenFeign"| Tenant
     Billing -->|"OpenFeign 账实对账"| Ledger
-    Billing -->|"优先健康渠道 / 故障切换"| Upstream
+    Billing -->|"优先健康渠道 / 切备"| Upstream
 
     Gateway <--> Redis
     Tenant <--> Redis
     Billing <--> Redis
     Ledger <--> Redis
-
-    Billing -->|"Outbox 可靠投递<br/>+ 180s 延迟回滚守卫"| MQ
-    MQ -->|"手动 ACK + 死信兜底"| Ledger
-
-    Tenant --> MySQL
-    Billing --> MySQL
-    Ledger --> MySQL
-    Gateway -.-> Nacos
-    Tenant -.-> Nacos
-    Billing -.-> Nacos
-    Ledger -.-> Nacos
+    Billing -->|"Outbox + 180s 延迟守卫"| MQ
+    MQ -->|"手动 ACK + DLQ"| Ledger
+    Tenant & Billing & Ledger --> MySQL
+    Gateway & Tenant & Billing & Ledger -.-> Nacos
 ```
 
-> 完整服务边界、全链路时序图与表结构设计：[docs/architecture.md](docs/architecture.md) · OpenAPI 3.0 契约：[docs/openapi.yaml](docs/openapi.yaml) · 架构权衡 ADR 与压测瓶颈复盘：[docs/design-decisions.md](docs/design-decisions.md)。
+沿着一条 `POST /v1/chat/completions` 请求走完全链路：
+
+1. **边缘鉴权与双维限流（`gateway`）**：通过 **Caffeine L1 → Redis L2 → Tenant L3** 校验 API Key（禁用 Key 时经 Redis Pub/Sub 毫秒级驱逐全节点 L1），剥离可伪造内部头，并执行原子 Lua **RPM**（ZSET 滑窗）+ **TPM**（O(1) 令牌桶）双维限流。`/actuator/health` 保持公开用于探活，`/actuator/prometheus` 等管理端点由独立的 `ActuatorSecurityWebFilter` 保护。
+2. **路由缓存与两阶段预扣（`billing`）**：通过 **30s L1 Caffeine 路由缓存**（定价/渠道变更经 Pub/Sub 实时失效）读取单价与渠道；`quota_reserve.lua` 以整数 `long` 微美元原子预扣（冷启动在 Redisson `RLock` 下扣除在途预扣后回源水合），并投递 **180s RabbitMQ TTL+DLX** 延迟回滚守卫。
+3. **三态熔断与 SSE 断连按实结算（`billing`）**：Redis 三态熔断器（`CLOSED → OPEN → HALF_OPEN`，`SET NX EX` 单探测防惊群）在首包前失败时自动切备或全额回滚；若客户端在流式吐出部分 Token 后强断，则按已交付 Token 以 `PARTIAL` 状态结算且不误伤上游健康度。
+4. **原子结算与 Outbox 可靠投递（`billing` → `MQ`）**：`quota_settle.lua` 按真实用量多退少补（当实耗大于预扣或超时退还后慢请求迟到触发 `SETTLED_LATE` 时，允许短暂结算后欠费以避免白嫖资损，同时阻断后续新请求直至充值）。两阶段 `FOR UPDATE SKIP LOCKED` Outbox Relay 抢占 `PROCESSING` 租约后带 Broker Confirm 投递 RabbitMQ。
+5. **双层幂等账本与校准（`ledger`）**：手动 ACK 消费端通过 Redis `SET NX`（DB 瞬时异常时自动清理键以保 DLQ 回放不丢单）+ MySQL `uk_request_id` 双层去重，提供 O(log N) **Keyset 游标分页**、**DLQ 安全回放** 与确定性 OpenFeign 账实对账。
+
+> **已知工程边界（详见 [docs/design-decisions.md](docs/design-decisions.md)）**：
+> - 并发**预扣准入阶段**保证零超扣（余额不足返回 `402`）；**结算阶段**在实耗超预扣或 `SETTLED_LATE` 补偿两种边界场景下允许短暂负余额（见 ADR-001）。
+> - 当前执行顺序为 `Redis 结算 → MySQL 写 billing_outbox → RabbitMQ`：Outbox 保障落库 MySQL 后到 MQ 的可靠投递，Redis 与 MySQL 之间仍存在窄宕机窗口，由后续对账策略兜底（见 ADR-007）。
+> - 完整时序图、表结构与 API 契约：[docs/architecture.md](docs/architecture.md) · [docs/openapi.yaml](docs/openapi.yaml)。
 
 ---
 
-## 为什么这样设计？
-
-QuotaFlow 不止步于简单转发代理，而是直面多租户 AI 网关在线上高并发运行时的 **10 类真实生产故障模式**，每项均有可验证源码与真实中间件集成测试兜底：
-
-| 生产故障模式 | 常见 Demo / 朴素代理痛点 | QuotaFlow 落地实现与实测结果 |
-| :--- | :--- | :--- |
-| **高并发超扣与浮点精度漂移** | 应用内存读改写余额，且用 `double` 计算金额产生精度误差 | 统一使用 `long` 微美元整数（`1 USD = 1,000,000`）+ 三段式原子 Lua 脚本（`reserve` → `settle` → `rollback`）；**50 线程极限并发抢扣**精确 **10 成功 / 40 余额不足 / 余额精确归 0** |
-| **SSE 半路断连白嫖资损 & 慢上游拖垮线程池** | 客户端吐出 2K Token 后强断，`IOException` 触发全额回滚且误伤上游熔断；长连接 SSE 很快打满 Tomcat 200 线程 | 精准区分「首包前上游失败（切备/全额回滚）」与「吐出部分 Token 后客户端断开（`ClientDisconnectDuringStreamException` → **`PARTIAL` 按实部分结算**，不误判上游故障）」；全服务启用 **Java 21 虚拟线程** + 共享连接池 `HttpClient` 隔离长连接 |
-| **多副本 Outbox 重复抢单 & InnoDB 锁放大** | 多实例同时扫出相同 `PENDING` 行重复投递；`OR` + `ORDER BY id` 触发 `Using filesort` 锁死整表 | 2-Phase Claim（短事务抢占 `PROCESSING` + 30s 租约，网络发送不占 DB 锁），使用 `FORCE INDEX (idx_outbox_status_retry)` 按 `(status, next_retry_at, id)` 索引顺序执行 **`FOR UPDATE SKIP LOCKED`**；实测双并发事务 **3+3 完全互斥零阻塞**，配套 **DLQ 查询与安全回放接口**（修复失败回滚 Redis 去重键漏删隐患） |
-| **熔断冷却到期瞬间的恢复惊群雪崩** | 冷却 TTL 到期后所有并发请求瞬间打回刚恢复的上游，二次打挂 | Redis 分布式三态熔断器（`CLOSED → OPEN → HALF_OPEN`），半开态通过 `SET NX EX` **全局仅放行 1 个探测请求**，探测失败则指数退避冷却（`30s → 60s → 120s → 240s → 300s`）；**6 并发半开测试**实测 **1 探测 / 5 快速切备** |
-| **大模型超长上下文击穿单维 RPM & 热 Key 打满 Redis** | 单条 80K Token 请求绕过 RPM 限流打爆上游配额；每次鉴权均穿透网络查 Redis | **两阶段 RPM（Lua ZSET 滑窗）+ TPM（Lua O(1) 令牌桶）双维限流**——网关入口基于 `Content-Length` 零拷贝预估准入，结算后回补扣减真实 `completion_tokens`；**Caffeine L1（随机抖动 TTL）+ Redis L2 + Redis Pub/Sub 实时失效广播**（禁用 Key 毫秒级全节点清除 L1） |
-| **并发充值“锁先于事务提交释放”** | 方法级 `@Transactional` 包在 Redisson 锁外层，放锁时尚未提交导致重复入账 | 使用 **Redisson `RLock` 严格包裹 `TransactionTemplate`**（先提交 MySQL、再增量更新 Redis、最后释放锁）+ `topup_ref` 唯一约束；通过 **8 线程并发重复充值真实集成测试** |
-| **上游调用中途宕机导致冻结额度泄漏** | 预扣后服务崩溃，冻结余额无人释放 | 每次预扣同步投递 `ReserveTimeoutEvent` 至 RabbitMQ **TTL+DLX 延迟队列（180s）**；超时后由 `ReserveTimeoutConsumer` 幂等执行共享 `quota_rollback.lua`（`ROLLED_BACK_TIMEOUT`）自动退还 |
-| **海量调用账本深分页卡顿** | `ORDER BY occurred_at DESC LIMIT 20 OFFSET 90000` 大量回表丢弃并额外执行 `COUNT(*)` | Flyway V2 建立联合索引 `(tenant_id, id DESC)`，接口改用 **Keyset 游标分页**（`id < cursorId`，`limit+1` 判定 `hasMore`）；MySQL 8.4 **20 万行** `EXPLAIN ANALYZE` 实测 `OFFSET 90K` 从 **95.20 ms（扫 90,020 行）→ 0.050 ms（扫 40 行），提速 1,904x** |
-| **Redis 意外宕机丢 AOF 引发账实偏差** | Redis 热余额与持久账单漂移后难以发现与恢复 | 定时 Checkpoint 将发生变化的 Redis 余额回写 MySQL；提供 `POST /api/billing/wallets/{id}/reconcile?autoRepair=true` 经 OpenFeign 按 `totalTopup - ledgerTotalCost` 核对并锁内一键修平 |
-| **跨微服务异步链路排障盲区** | 跨 HTTP / Feign / RabbitMQ 日志无法关联，缺乏业务黄金指标 | 全链路 **SLF4J MDC**（`requestId`、`tenantId`）贯穿 Gateway → OpenFeign → Billing → RabbitMQ Header → Ledger；四服务暴露受保护的 **`/actuator/prometheus`** 黄金指标，并附带开箱即用的 **Prometheus + Grafana** 编排（`docker/docker-compose.observability.yml`） |
-
----
-
-## 控制台预览
-
-| 全链路交互动图（总览仪表盘 → SSE 流式调用 → 主备切流 → 暗色账本 → 请求明细抽屉） |
-| :---: |
-| ![QuotaFlow 演示动图](docs/assets/quotaflow-demo.gif) |
+## 控制台与可观测性
 
 | 总览仪表盘 · 浅色模式（核心 KPI、主备延迟 P50/P95 分布、模型占比、租户余额校准） |
 | :---: |
@@ -112,23 +107,23 @@ QuotaFlow 不止步于简单转发代理，而是直面多租户 AI 网关在线
 
 ## 实测基准与 CI 门禁
 
-所有指标均可在本地脚本一键复现，并在 [GitHub Actions CI](.github/workflows/ci.yml) 中拉起真实 `mysql:8.4`、`redis:7.4-alpine` 与 `rabbitmq:3.13-alpine` 容器自动验证。完整压测数据与原始 `EXPLAIN ANALYZE` 见 [docs/benchmarks/BENCHMARK.md](docs/benchmarks/BENCHMARK.md)：
+所有指标均可通过本地脚本复现，并在 [GitHub Actions CI](.github/workflows/ci.yml) 中拉起真实 `mysql:8.4`、`redis:7.4-alpine` 与 `rabbitmq:3.13-alpine` 容器验证。完整表格与原始 `EXPLAIN ANALYZE` 见 [docs/benchmarks/BENCHMARK.md](docs/benchmarks/BENCHMARK.md)。
 
 | 验证维度 | 实测基线 |
 | :--- | :--- |
 | **GitHub Actions 真实容器 CI** | **83 项后端单测 + 18 项真实中间件集成测试（`*IT.java`）+ 10 项前端 Vitest（共 111 项）全绿通过**，含 ESLint 与多目标 Docker 构建验证 |
 | **JaCoCo 合并行覆盖率** | 总计 **75.55%**（`1,941 / 2,569`；`gateway` **85.00%** · `common` **83.72%** · `ledger` **83.38%** · `billing` **73.96%** · `tenant` **63.64%**，`jacoco:check` 模块底线 `>= 60%`） |
 | **MySQL 8.4 20 万行深分页对比** | `OFFSET 90,000`：**95.20 ms**（扫 90,020 行）→ Keyset 游标：**0.050 ms**（扫 40 行），实测提速 **1,904x** |
-| **路由缓存优化前后对比（实测）** | Billing L1 Caffeine + Pub/Sub 失效（**命中率 99.2%**，Feign 调用 `133 → 1`）：**40 并发吞吐 `67.34 → 91.52 req/s`（+35.9%）**，**P95 `246 → 147 ms`（-40.2%）**，资金 **0 误差** |
-| **生产级故障注入与并发集成验证** | 全部真实中间件通过：**双并发 `SKIP LOCKED` 3+3 零重叠**、**6 并发半开单探测**、**SSE 断连 `PARTIAL` 部分结算**、**Pub/Sub 毫秒级 L1 驱逐**、**O(1) TPM 令牌桶**、**DLQ 安全回放** |
+| **路由缓存优化前后对比（实测）** | Billing L1 Caffeine + Pub/Sub 失效（**命中率 99.2%**，Feign 调用 `133 → 1`）：**40 并发吞吐 `67.34 → 91.52 req/s`（+35.9%）**，**P95 `246 → 147 ms`（-40.2%）**，资金 **0 漂移** |
+| **故障注入与并发集成验证** | **50 线程 Lua 预扣**（`10 成功 / 40 不足 / 余额归 0`）、**8 线程 Redisson 充值幂等**、**双并发 `SKIP LOCKED` 3+3 互斥**、**6 并发半开单探测**、**SSE `PARTIAL` 部分结算**、**Pub/Sub L1 失效**、**O(1) TPM 令牌桶**、**DLQ 安全回放** |
 
-> *诚实边界说明*：本地压测基于单机 Docker 与内置 Mock 上游验证并发正确性、SQL 执行计划与资金零漂移，不代表跨机房集群极限吞吐或公网真实大模型网络延迟。
+> *范围说明*：压测基于单机 Docker 与内置 Mock 上游验证并发正确性、SQL 执行计划与账实零漂移，不代表跨机房集群吞吐或公网大模型网络延迟。
 
 ---
 
 ## 快速启动
 
-### 方式一：全栈 Docker Compose 一键启动（无需本地 JDK）
+### 方式一：全栈 Docker Compose
 
 ```bash
 docker compose -f docker/docker-compose.yml -f docker/docker-compose.full.yml up --build -d
@@ -141,56 +136,38 @@ macOS / Linux 可直接使用根目录 [Makefile](Makefile)（`make up` / `make 
 
 ### 方式二：本地开发启动（JDK 21+ & Docker Desktop）
 
-> MySQL 映射到宿主机 **`3307`** 端口避免与本机 `3306` 冲突；项目内置 Maven Wrapper（`mvnw` / `mvnw.cmd`），无需全局安装 Maven。
+> MySQL 映射到宿主机 **`3307`** 端口避免与本机 `3306` 冲突；项目内置 Maven Wrapper（`mvnw` / `mvnw.cmd`）。
 
 ```powershell
-# 1. 启动 MySQL 8.4 / Redis 7.4 / RabbitMQ 3.13 / Nacos 2.4
 .\scripts\start-infra.ps1
-
-# 2. 编译并启动 4 个微服务
 .\scripts\start-services.ps1
 ```
 
 启动完成后访问：
 - **运维控制台**：`http://localhost:8080/`（本地默认管理口令 `qf_admin_local_2026`，配置见 [`.env.example`](.env.example)）
 - **Grafana / Prometheus**（启用监控编排后）：`http://localhost:3000/`（`admin` / `quotaflow_grafana`，默认开启匿名只读）· `http://localhost:9090/`
-- **Nacos 注册中心**：`http://localhost:8848/nacos`
-- **RabbitMQ 控制台**：`http://localhost:15672`（账号 `quotaflow` / 密码 `quotaflow_mq_pass`）
+- **Nacos / RabbitMQ**：`http://localhost:8848/nacos` · `http://localhost:15672`（`quotaflow` / `quotaflow_mq_pass`）
 
-### 一键运行验收与压测脚本
+### 一键验收与压测
 
 ```powershell
-# 全量单测 + 真实中间件集成测试 + JaCoCo 覆盖率报告
-.\mvnw.cmd verify -Pintegration-tests -B
-
-# 全链路 E2E 验收（PowerShell / Bash 双版本）
-.\scripts\verify-e2e.ps1
-# macOS / Linux: bash ./scripts/verify-e2e.sh
-
-# 20 万行 MySQL 8.4 深分页对比（OFFSET vs Keyset 游标 + EXPLAIN ANALYZE，自动清理测试数据）
-.\scripts\bench-deep-pagination.ps1
-
-# 多并发资金一致性压测
+.\mvnw.cmd verify -Pintegration-tests -B     # 单测 + 真实中间件 IT + JaCoCo 门禁
+.\scripts\verify-e2e.ps1                     # macOS/Linux: bash ./scripts/verify-e2e.sh
+.\scripts\bench-deep-pagination.ps1          # 20 万行 MySQL 8.4 深分页对比
 .\scripts\load-test.ps1 -Requests 50 -Concurrency 25
-
-# Python OpenAI 协议客户端直连演示（含流式 SSE 与主备切换）
 python .\examples\openai_client_demo.py
 ```
 
-### 2 行代码零侵入接入（OpenAI SDK 兼容）
+### 2 行代码接入 OpenAI SDK
 
-内置零费用演示账号：
+内置演示账号：
 - **演示租户 #1**（`60 RPM`，初始 `$10.00`）：`qf_live_datapilot_demo_key_2026`
-- **演示租户 #2**（`5 RPM`，初始 `$0.50`，便于快速验证 `429` 限流与低余额告警）：`qf_live_demolab_rate_test_2026`
+- **演示租户 #2**（`5 RPM`，初始 `$0.50`，便于测试 `429` 与低余额告警）：`qf_live_demolab_rate_test_2026`
 
 ```python
 from openai import OpenAI
 
-client = OpenAI(
-    base_url="http://localhost:8080/v1",
-    api_key="qf_live_datapilot_demo_key_2026",
-)
-
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="qf_live_datapilot_demo_key_2026")
 resp = client.chat.completions.create(
     model="gpt-6.1-sol",
     messages=[{"role": "user", "content": "Analyze Q4 revenue anomaly"}],
@@ -199,9 +176,9 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-### 与 DataPilot 联动接入
+### 配套项目：DataPilot（协议兼容对接示例）
 
-QuotaFlow 可直接作为配套 Agent 项目 **[DataPilot](https://github.com/Zhe-Fang/DataPilot)**（本地优先的数据分析 Agent，支持 Tool Calling 与 Prompt Cache 透传）的统一多租户网关与实时计量计费底座。在 DataPilot 的 `.env` 中填入以下 4 行即可直接对接：
+QuotaFlow 面向配套数据分析 Agent 项目 **[DataPilot](https://github.com/Zhe-Fang/DataPilot)**（支持 Tool Calling 与 Prompt Cache 统计）提供兼容 OpenAI 协议的网关与计量入口。在 DataPilot 的 `.env` 中填入以下配置即可对接本地 QuotaFlow：
 
 ```env
 AGENT_LLM_ENABLED=true
@@ -210,33 +187,33 @@ AGENT_LLM_API_KEY=qf_live_datapilot_demo_key_2026
 AGENT_LLM_MODEL=deepseek-flash
 ```
 
+> *对接说明*：QuotaFlow 默认配置内置 `mock://` 上游，且 DataPilot 默认将未配置单价的 `localhost` 模型视作免费端点（如需在 DataPilot 侧同步统计本地端点预算成本，请显式配置 `AGENT_LLM_INPUT_PRICE_PER_1M_USD` 与 `AGENT_LLM_OUTPUT_PRICE_PER_1M_USD`）；接入真实大模型只需在 QuotaFlow 控制台新增真实 OpenAI 兼容上游渠道。
+
 ---
 
 ## 仓库目录与文档导航
 
 ```text
 QuotaFlow/
-├── quotaflow-common/           # 公共契约、MicroUsd 整数金额、SHA-256 工具、OpenAI DTO
-├── quotaflow-gateway/          # Spring Cloud Gateway：API Key/管理口令鉴权、Lua ZSET 限流、Web 控制台
-├── quotaflow-tenant-service/   # 租户、API Key 哈希、模型定价、上游渠道与 Cache Aside 防穿透缓存
-├── quotaflow-billing-service/  # 两阶段 Redis Lua 计费、SSE 代理、渠道熔断、Outbox 补偿、Redisson 对账
-├── quotaflow-ledger-service/   # 双层幂等 MQ 消费、TTL+DLX 超时回滚、Keyset 游标深分页账本与告警
-├── frontend/                   # React 19 + TypeScript + Vite 控制台（构建产出直出至网关静态目录）
+├── quotaflow-common/           # 公共契约、MicroUsd 整数金额、SHA-256 工具、共享 Lua 脚本
+├── quotaflow-gateway/          # Spring Cloud Gateway：ActuatorWebFilter、L1/L2 鉴权、Lua RPM/TPM 限流
+├── quotaflow-tenant-service/   # 租户、API Key 哈希、模型定价、上游渠道与 Pub/Sub 失效广播
+├── quotaflow-billing-service/  # L1 路由缓存、两阶段 Lua 计费、SSE 代理、三态熔断、SKIP LOCKED Outbox
+├── quotaflow-ledger-service/   # 双层幂等 MQ 消费、180s TTL+DLX 超时回滚、Keyset 游标账本与 DLQ
+├── frontend/                   # React 19 + TypeScript + Vite 控制台（含 ESLint / Vitest / 本地演示模式）
 ├── docker/                     # 中间件、全栈及 Prometheus/Grafana 监控编排
 ├── scripts/                    # 启停、E2E（PowerShell + Bash）、压测与 20 万行深分页脚本
 ├── examples/                   # OpenAI 协议 Python 直连示例（非流式 + SSE）
-├── Dockerfile                  # 多目标构建模板（backend 无前端构建开销 + gateway 含控制台）
+├── Dockerfile                  # 多目标构建模板（backend + gateway）
 ├── Makefile                    # 跨平台快捷命令
-├── CHANGELOG.md                # v1.0.0 版本变更日志
+├── CHANGELOG.md                # 版本变更日志
 └── docs/
-    ├── architecture.md               # 服务边界、全链路时序图与数据库隔离设计
-    ├── design-decisions.md           # 架构权衡 ADR 与压测瓶颈复盘
-    ├── openapi.yaml                  # OpenAPI 3.0.3 接口契约
-    ├── benchmarks/BENCHMARK.md       # 实测压测、20 万行 SQL 调优与覆盖率报告
-    └── assets/                       # 控制台亮/暗双主题预览图
+    ├── architecture.md         # 全链路时序图、服务边界与三库隔离
+    ├── design-decisions.md     # 架构权衡 ADR（含 ADR-007 跨存储一致性窗口）与瓶颈复盘
+    ├── openapi.yaml            # OpenAPI 3.0.3 接口契约
+    ├── benchmarks/BENCHMARK.md # 压测、路由缓存优化对比、20 万行 SQL 与覆盖率报告
+    └── assets/                 # 演示动图、控制台截图与 Grafana 实时大盘
 ```
-
----
 
 ## License
 

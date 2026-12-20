@@ -10,6 +10,10 @@ This document captures the key engineering trade-offs behind QuotaFlow and an ho
 - **Decision**: Execute `quota_reserve.lua`, `quota_settle.lua`, and `quota_rollback.lua` atomically inside Redis's single-threaded event loop; reserve `Redisson RLock` only for cold-cache hydration, top-ups, and wallet reconciliation.
 - **Why not Redisson locks on the hot path?** Lock acquisition + renewal + DB round-trip + release adds multiple network RTTs, contention tail latency, and deadlock/lease-expiry complexity on every inference request. Redis Lua completes check-and-deduct in **1 RTT** with strict atomicity and idempotency keys (`qf:reserve:{requestId}`).
 - **Trade-off**: Redis holds hot balance state, mitigated by AOF persistence, scheduled MySQL checkpointing, cold-cache hydration summing genuinely active reservations (preventing double-credit), and deterministic OpenFeign ledger reconciliation.
+- **Exact Overdraft Boundary (`quota_settle.lua`)**: Concurrent `reserve` enforces **zero-overdraw admission** (requests are rejected with `402` once available balance is exhausted). At settlement time, however, `quota_settle.lua` intentionally allows bounded post-settlement debt in two cases:
+  1. When real upstream token cost exceeds the conservative pre-deducted estimate (`actual > reserved`);
+  2. When a slow upstream call completes after the 180s `ROLLED_BACK_TIMEOUT` guard (`SETTLED_LATE` compensatory `DECRBY`).
+  This avoids silently writing off real upstream token spend and keeps hot wallets aligned with `usage_ledger`, while blocking subsequent new requests at reserve time until topped up.
 
 ## ADR-002: Integer `long` Micro-USD vs. `BigDecimal` / `double`
 
@@ -38,6 +42,15 @@ This document captures the key engineering trade-offs behind QuotaFlow and an ho
 
 - **Context**: Duplicating `quota_rollback.lua` and `tpm_token_bucket.lua` across modules invites silent drift; exposing `/actuator/prometheus` and `/actuator/metrics` publicly on gateway `:8080` leaks operational telemetry.
 - **Decision**: Keep shared Lua scripts solely under `quotaflow-common/src/main/resources/lua/` (parameterizing rollback target status via `ARGV[2]`, defaulting to `'ROLLED_BACK'`). Allow `/actuator/health` publicly for probes while gating all other `/actuator/**` endpoints behind constant-time `X-Admin-Token` or `Authorization: Bearer <adminToken>`.
+
+## ADR-007: Cross-Store Consistency Window (Redis Settlement vs. MySQL Outbox)
+
+- **Context**: In `ChatCompletionProxyService.settleAndEnqueueOutbox`, execution follows `Redis quota_settle.lua` → `MySQL INSERT billing_outbox` → `RabbitMQ publish`.
+- **Honest Boundary**: The Transactional Outbox reliably closes the gap between **MySQL persistence and RabbitMQ delivery**, but it does **not** make cross-store **Redis + MySQL** writes atomic. If the billing JVM crashes between Redis settlement and `INSERT billing_outbox`, Redis has already deducted the charge while no ledger event exists in MySQL.
+- **Behavior Under Reconciliation**: Because `WalletReconciliationService` treats `totalTopup - ledgerTotalCost` as the durable source of truth, a subsequent `autoRepair=true` reconciliation treats that missing outbox charge as drift and restores the Redis balance—preserving wallet-vs-ledger consistency at the cost of a single-request revenue leak during that narrow crash window.
+- **Production Evolution Paths**:
+  1. Persist a `PENDING` settlement intent in MySQL before finalizing the Redis settlement (or reconcile asynchronously against a durable append-only settlement log / Redis Stream consumer group).
+  2. Emit an alert counter whenever reconciliation detects non-zero drift before executing `autoRepair`.
 
 ---
 
