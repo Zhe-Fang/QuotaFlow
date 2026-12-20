@@ -262,8 +262,12 @@ public class TenantManagementService {
         entity.setEnabled(true);
         entity.setUpdatedAt(Instant.now());
         ModelPricingEntity saved = modelPricingRepository.save(entity);
-        String cacheKey = modelCacheKey(saved.getModelName());
-        runAfterCommit(() -> safeRedisDelete(cacheKey));
+        String normalizedModel = saved.getModelName().trim().toLowerCase(Locale.ROOT);
+        String cacheKey = modelCacheKey(normalizedModel);
+        runAfterCommit(() -> {
+            safeRedisDelete(cacheKey);
+            publishModelRouteInvalidation(normalizedModel);
+        });
         return saved;
     }
 
@@ -321,6 +325,7 @@ public class TenantManagementService {
             if (!exactKeys.isEmpty()) {
                 redisTemplate.delete(exactKeys);
             }
+            publishModelRouteInvalidation("*");
         } catch (Exception e) {
             log.warn("Failed to evict model route caches: {}", e.getMessage());
         }
@@ -447,6 +452,14 @@ public class TenantManagementService {
             redisTemplate.convertAndSend(QuotaFlowConstants.REDIS_API_KEY_INVALIDATE_CHANNEL, keyHash);
         } catch (Exception e) {
             log.warn("Redis Pub/Sub API key invalidation failed for hash {}: {}", keyHash, e.getMessage());
+        }
+    }
+
+    private void publishModelRouteInvalidation(String target) {
+        try {
+            redisTemplate.convertAndSend(QuotaFlowConstants.REDIS_MODEL_ROUTE_INVALIDATE_CHANNEL, target);
+        } catch (Exception e) {
+            log.warn("Redis Pub/Sub model route invalidation failed for target {}: {}", target, e.getMessage());
         }
     }
 

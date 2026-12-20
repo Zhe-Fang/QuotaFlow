@@ -8,4 +8,4 @@ providers:
     disableDeletion: false
     updateIntervalSeconds: 15
     options:
-      path: /etc/grafana/provisioning/dashboards/json
+      path: /etc/grafana/dashboards

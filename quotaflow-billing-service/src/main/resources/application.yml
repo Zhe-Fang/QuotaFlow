@@ -37,6 +37,8 @@ spring:
         enabled: ${QF_NACOS_ENABLED:true}
 
 quotaflow:
+  route-cache:
+    enabled: ${QF_ROUTE_CACHE_ENABLED:true}
   reserve:
     # Delay queue TTL (ms): un-settled reservations auto-rollback after 180s (covers long reasoning/SSE streams)
     timeout-ms: ${QF_RESERVE_TIMEOUT_MS:180000}

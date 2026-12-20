@@ -26,6 +26,7 @@ import { PlaygroundPage } from './components/PlaygroundPage';
 import { Sidebar, ViewId } from './components/Sidebar';
 import { TenantsKeysPage } from './components/TenantsKeysPage';
 import { TraceDrawer } from './components/TraceDrawer';
+import { isDemoMode } from './api/demoMock';
 
 interface ToastItem {
   id: number;
@@ -264,6 +265,33 @@ export function App() {
       />
 
       <main className="main-area">
+        {isDemoMode() && (
+          <div
+            style={{
+              marginBottom: '12px',
+              padding: '8px 14px',
+              borderRadius: '8px',
+              fontSize: '12px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '12px',
+              background: 'var(--bg-subtle, rgba(59, 130, 246, 0.08))',
+              border: '1px solid var(--border, rgba(148, 163, 184, 0.25))',
+              color: 'var(--text-secondary, inherit)',
+            }}
+          >
+            <span>交互式静态预览模式（浏览器内存模拟数据，支持流式 SSE、切流与实时扣费演示）</span>
+            <a
+              href="https://github.com/Zhe-Fang/QuotaFlow"
+              target="_blank"
+              rel="noreferrer"
+              style={{ color: 'var(--accent, #2563eb)', fontWeight: 600, whiteSpace: 'nowrap' }}
+            >
+              GitHub 完整 Docker 部署 →
+            </a>
+          </div>
+        )}
         {view === 'overview' && (
           <OverviewPage
             summary={summary}

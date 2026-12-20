@@ -269,8 +269,14 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "sum by (tier) (quotaflow_gateway_apikey_cache_total)",
-          "legendFormat": "{{tier}}",
+          "legendFormat": "apikey {{tier}}",
           "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "sum by (tier) (quotaflow_billing_route_cache_total)",
+          "legendFormat": "route {{tier}}",
+          "refId": "B"
         }
       ]
     },

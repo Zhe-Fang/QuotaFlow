@@ -37,6 +37,7 @@ public class ChatCompletionProxyService {
     private final BillingEventPublisher eventPublisher;
     private final BillingOutboxRelayService outboxRelayService;
     private final BillingMetrics billingMetrics;
+    private final ModelRouteCacheService modelRouteCacheService;
 
     public ChatCompletionProxyService(
             TenantServiceClient tenantServiceClient,
@@ -46,7 +47,19 @@ public class ChatCompletionProxyService {
             BillingEventPublisher eventPublisher,
             BillingOutboxRelayService outboxRelayService
     ) {
-        this(tenantServiceClient, quotaEngine, walletService, upstreamProxyClient, eventPublisher, outboxRelayService, null);
+        this(tenantServiceClient, quotaEngine, walletService, upstreamProxyClient, eventPublisher, outboxRelayService, null, null);
+    }
+
+    public ChatCompletionProxyService(
+            TenantServiceClient tenantServiceClient,
+            RedisQuotaEngine quotaEngine,
+            WalletService walletService,
+            UpstreamProxyClient upstreamProxyClient,
+            BillingEventPublisher eventPublisher,
+            BillingOutboxRelayService outboxRelayService,
+            BillingMetrics billingMetrics
+    ) {
+        this(tenantServiceClient, quotaEngine, walletService, upstreamProxyClient, eventPublisher, outboxRelayService, billingMetrics, null);
     }
 
     @Autowired
@@ -57,7 +70,8 @@ public class ChatCompletionProxyService {
             UpstreamProxyClient upstreamProxyClient,
             BillingEventPublisher eventPublisher,
             BillingOutboxRelayService outboxRelayService,
-            BillingMetrics billingMetrics
+            BillingMetrics billingMetrics,
+            ModelRouteCacheService modelRouteCacheService
     ) {
         this.tenantServiceClient = tenantServiceClient;
         this.quotaEngine = quotaEngine;
@@ -66,6 +80,7 @@ public class ChatCompletionProxyService {
         this.eventPublisher = eventPublisher;
         this.outboxRelayService = outboxRelayService;
         this.billingMetrics = billingMetrics;
+        this.modelRouteCacheService = modelRouteCacheService;
     }
 
     public ProxyExecutionResult executeChatCompletion(
@@ -390,6 +405,9 @@ public class ChatCompletionProxyService {
     }
 
     private ModelRouteInfo fetchModelRoute(String modelName) {
+        if (modelRouteCacheService != null) {
+            return modelRouteCacheService.getModelRoute(modelName);
+        }
         try {
             return tenantServiceClient.getModelRoute(modelName);
         } catch (FeignException.NotFound e) {

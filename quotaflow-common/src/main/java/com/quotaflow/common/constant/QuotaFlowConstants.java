@@ -28,6 +28,7 @@ public final class QuotaFlowConstants {
     public static final String REDIS_API_KEY_CACHE = "qf:apikey:";
     public static final String REDIS_API_KEY_INVALIDATE_CHANNEL = "qf:pubsub:apikey:invalidate";
     public static final String REDIS_MODEL_ROUTE_CACHE = "qf:model:";
+    public static final String REDIS_MODEL_ROUTE_INVALIDATE_CHANNEL = "qf:pubsub:model-route:invalidate";
     public static final String REDIS_RPM_LIMIT_PREFIX = "qf:rpm:";
     public static final String REDIS_TPM_LIMIT_PREFIX = "qf:tpm:";
     public static final String REDIS_BALANCE_PREFIX = "qf:balance:";
