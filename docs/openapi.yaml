@@ -1,0 +1,485 @@
+openapi: 3.0.3
+info:
+  title: QuotaFlow API
+  version: 1.0.0
+  description: |
+    Multi-tenant OpenAI-compatible AI API Gateway and real-time micro-USD billing platform.
+    All external traffic enters via `quotaflow-gateway` (`:8080`).
+    - `/v1/**` endpoints require `Authorization: Bearer qf_live_...` API key authentication.
+    - `/api/**` admin endpoints require `X-Admin-Token: <QF_ADMIN_TOKEN>`.
+    - `/actuator/health` is public for probes; other `/actuator/**` endpoints require admin token or bearer admin token.
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+servers:
+  - url: http://localhost:8080
+    description: Local QuotaFlow Gateway
+tags:
+  - name: OpenAI Proxy
+  - name: Tenant & Keys
+  - name: Billing & Wallets
+  - name: Ledger & DLQ
+security: []
+components:
+  securitySchemes:
+    BearerApiKey:
+      type: http
+      scheme: bearer
+      description: Tenant API key (`qf_live_...`), verified via L1 Caffeine -> L2 Redis -> L3 Tenant Service.
+    AdminToken:
+      type: apiKey
+      in: header
+      name: X-Admin-Token
+      description: Constant-time verified administrator token (`QF_ADMIN_TOKEN`).
+  schemas:
+    ApiResponse:
+      type: object
+      properties:
+        code:
+          type: string
+          example: OK
+        message:
+          type: string
+          example: success
+        data:
+          nullable: true
+        requestId:
+          type: string
+          example: req-a1b2c3d4e5f67890
+    ChatCompletionRequest:
+      type: object
+      required: [model, messages]
+      properties:
+        model:
+          type: string
+          example: gpt-6.1-sol
+        messages:
+          type: array
+          items:
+            type: object
+            required: [role, content]
+            properties:
+              role:
+                type: string
+                enum: [system, user, assistant, tool]
+              content:
+                type: string
+        max_tokens:
+          type: integer
+          example: 256
+        temperature:
+          type: number
+          example: 0.2
+        stream:
+          type: boolean
+          default: false
+        stream_options:
+          type: object
+          properties:
+            include_usage:
+              type: boolean
+              default: true
+    TopupRequest:
+      type: object
+      required: [amountMicroUsd, topupRef]
+      properties:
+        amountMicroUsd:
+          type: integer
+          format: int64
+          example: 5000000
+        topupRef:
+          type: string
+          example: inv-2026-0001
+        note:
+          type: string
+    CreateTenantRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        alertThresholdMicroUsd:
+          type: integer
+          format: int64
+          default: 1000000
+    CreateApiKeyRequest:
+      type: object
+      required: [tenantId, keyName]
+      properties:
+        tenantId:
+          type: integer
+          format: int64
+        keyName:
+          type: string
+        rpmLimit:
+          type: integer
+          default: 60
+        tpmLimit:
+          type: integer
+          default: 60000
+    ModelPricingRequest:
+      type: object
+      required: [modelName, inputPricePer1kMicroUsd, outputPricePer1kMicroUsd]
+      properties:
+        modelName:
+          type: string
+        inputPricePer1kMicroUsd:
+          type: integer
+          format: int64
+        outputPricePer1kMicroUsd:
+          type: integer
+          format: int64
+        defaultMaxTokens:
+          type: integer
+          default: 1024
+        enabled:
+          type: boolean
+          default: true
+    UpstreamChannelRequest:
+      type: object
+      required: [name, baseUrl, priority]
+      properties:
+        name:
+          type: string
+        baseUrl:
+          type: string
+        apiKey:
+          type: string
+        priority:
+          type: integer
+        timeoutMs:
+          type: integer
+          default: 30000
+        enabled:
+          type: boolean
+          default: true
+paths:
+  /v1/models:
+    get:
+      tags: [OpenAI Proxy]
+      summary: List enabled models (OpenAI-compatible)
+      security:
+        - BearerApiKey: []
+      responses:
+        '200':
+          description: Enabled model catalog
+        '401':
+          description: Invalid or missing API key
+        '429':
+          description: RPM limit exceeded
+  /v1/chat/completions:
+    post:
+      tags: [OpenAI Proxy]
+      summary: OpenAI-compatible chat completion proxy (JSON or SSE stream)
+      security:
+        - BearerApiKey: []
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          schema:
+            type: string
+          description: Optional duplicate-request guard (returns 409 on replay)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatCompletionRequest'
+      responses:
+        '200':
+          description: Completion response or `text/event-stream` SSE stream
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+            X-QuotaFlow-Channel:
+              schema: { type: string }
+            X-QuotaFlow-Cost-MicroUsd:
+              schema: { type: integer, format: int64 }
+            X-QuotaFlow-Balance-MicroUsd:
+              schema: { type: integer, format: int64 }
+            X-RateLimit-Limit:
+              schema: { type: integer }
+            X-RateLimit-Remaining:
+              schema: { type: integer }
+            X-RateLimit-Limit-Tokens:
+              schema: { type: integer }
+            X-RateLimit-Remaining-Tokens:
+              schema: { type: integer }
+        '401':
+          description: Unauthorized
+        '402':
+          description: Insufficient wallet balance
+        '409':
+          description: Duplicate Idempotency-Key
+        '429':
+          description: RPM or TPM rate limit exceeded
+        '502':
+          description: All upstream channels failed (reserved quota rolled back)
+        '503':
+          description: Upstream tenant verification temporarily unavailable
+  /api/tenant/tenants:
+    get:
+      tags: [Tenant & Keys]
+      summary: List tenants
+      security: [{ AdminToken: [] }]
+      responses:
+        '200': { description: List of tenants }
+    post:
+      tags: [Tenant & Keys]
+      summary: Create tenant
+      security: [{ AdminToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTenantRequest' }
+      responses:
+        '200': { description: Created tenant }
+  /api/tenant/keys:
+    get:
+      tags: [Tenant & Keys]
+      summary: List API keys (hashed metadata only)
+      security: [{ AdminToken: [] }]
+      responses:
+        '200': { description: List of API keys }
+    post:
+      tags: [Tenant & Keys]
+      summary: Issue new SHA-256 hashed API key (plaintext returned once)
+      security: [{ AdminToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateApiKeyRequest' }
+      responses:
+        '200': { description: Issued API key }
+  /api/tenant/keys/{keyId}/disable:
+    post:
+      tags: [Tenant & Keys]
+      summary: Disable API key and broadcast Pub/Sub L1 eviction
+      security: [{ AdminToken: [] }]
+      parameters:
+        - in: path
+          name: keyId
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200': { description: Key disabled }
+  /api/tenant/models:
+    get:
+      tags: [Tenant & Keys]
+      summary: List model pricing catalog
+      security: [{ AdminToken: [] }]
+      responses:
+        '200': { description: Model pricing list }
+    post:
+      tags: [Tenant & Keys]
+      summary: Create or update model pricing
+      security: [{ AdminToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ModelPricingRequest' }
+      responses:
+        '200': { description: Saved model pricing }
+  /api/tenant/channels:
+    get:
+      tags: [Tenant & Keys]
+      summary: List upstream channels
+      security: [{ AdminToken: [] }]
+      responses:
+        '200': { description: Upstream channel list }
+    post:
+      tags: [Tenant & Keys]
+      summary: Register upstream channel
+      security: [{ AdminToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpstreamChannelRequest' }
+      responses:
+        '200': { description: Saved channel }
+  /api/tenant/channels/{channelId}/toggle:
+    post:
+      tags: [Tenant & Keys]
+      summary: Toggle upstream channel enabled flag
+      security: [{ AdminToken: [] }]
+      parameters:
+        - in: path
+          name: channelId
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200': { description: Channel updated }
+  /api/billing/wallets:
+    get:
+      tags: [Billing & Wallets]
+      summary: List tenant wallet snapshots (Redis vs MySQL)
+      security: [{ AdminToken: [] }]
+      responses:
+        '200': { description: Wallet snapshots }
+  /api/billing/wallets/{tenantId}:
+    get:
+      tags: [Billing & Wallets]
+      summary: Get single tenant wallet snapshot
+      security: [{ AdminToken: [] }]
+      parameters:
+        - in: path
+          name: tenantId
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200': { description: Wallet snapshot }
+  /api/billing/wallets/{tenantId}/topup:
+    post:
+      tags: [Billing & Wallets]
+      summary: Idempotent wallet top-up (Redisson lock wrapping TransactionTemplate)
+      security: [{ AdminToken: [] }]
+      parameters:
+        - in: path
+          name: tenantId
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TopupRequest' }
+      responses:
+        '200': { description: Top-up result }
+  /api/billing/wallets/{tenantId}/topups:
+    get:
+      tags: [Billing & Wallets]
+      summary: List wallet top-up history
+      security: [{ AdminToken: [] }]
+      parameters:
+        - in: path
+          name: tenantId
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200': { description: Top-up history }
+  /api/billing/wallets/{tenantId}/sync:
+    post:
+      tags: [Billing & Wallets]
+      summary: Checkpoint Redis balance to MySQL for a tenant
+      security: [{ AdminToken: [] }]
+      parameters:
+        - in: path
+          name: tenantId
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200': { description: Synced snapshot }
+  /api/billing/wallets/sync-all:
+    post:
+      tags: [Billing & Wallets]
+      summary: Checkpoint all tenant Redis balances to MySQL
+      security: [{ AdminToken: [] }]
+      responses:
+        '200': { description: Synced all wallets }
+  /api/billing/wallets/{tenantId}/reconcile:
+    get:
+      tags: [Billing & Wallets]
+      summary: Check wallet-vs-ledger drift (read-only)
+      security: [{ AdminToken: [] }]
+      parameters:
+        - in: path
+          name: tenantId
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200': { description: Reconciliation report }
+    post:
+      tags: [Billing & Wallets]
+      summary: Reconcile and optionally repair wallet balance (blocked when outbox backlog exists)
+      security: [{ AdminToken: [] }]
+      parameters:
+        - in: path
+          name: tenantId
+          required: true
+          schema: { type: integer, format: int64 }
+        - in: query
+          name: autoRepair
+          schema: { type: boolean, default: false }
+      responses:
+        '200': { description: Reconciliation report }
+  /api/billing/outbox/stats:
+    get:
+      tags: [Billing & Wallets]
+      summary: Get transactional outbox counts (pending/processing/sent/failed)
+      security: [{ AdminToken: [] }]
+      responses:
+        '200': { description: Outbox stats }
+  /api/ledger/usage:
+    get:
+      tags: [Ledger & DLQ]
+      summary: List recent usage ledger entries
+      security: [{ AdminToken: [] }]
+      responses:
+        '200': { description: Usage records }
+  /api/ledger/usage/page:
+    get:
+      tags: [Ledger & DLQ]
+      summary: Keyset cursor-paginated usage ledger query (O(log N))
+      security: [{ AdminToken: [] }]
+      parameters:
+        - in: query
+          name: tenantId
+          schema: { type: integer, format: int64 }
+        - in: query
+          name: modelName
+          schema: { type: string }
+        - in: query
+          name: cursorId
+          schema: { type: integer, format: int64 }
+        - in: query
+          name: limit
+          schema: { type: integer, default: 25, maximum: 100 }
+      responses:
+        '200': { description: CursorPage of UsageRecord }
+  /api/ledger/summary:
+    get:
+      tags: [Ledger & DLQ]
+      summary: Aggregated usage summary (requests, tokens, cost, avg latency)
+      security: [{ AdminToken: [] }]
+      parameters:
+        - in: query
+          name: tenantId
+          schema: { type: integer, format: int64 }
+      responses:
+        '200': { description: Usage summary }
+  /api/ledger/breakdown:
+    get:
+      tags: [Ledger & DLQ]
+      summary: Usage breakdown by model and upstream channel
+      security: [{ AdminToken: [] }]
+      responses:
+        '200': { description: Breakdown metrics }
+  /api/ledger/alerts:
+    get:
+      tags: [Ledger & DLQ]
+      summary: List low-balance and timeout-rollback alert records
+      security: [{ AdminToken: [] }]
+      responses:
+        '200': { description: Alert records }
+  /api/ledger/dlq/stats:
+    get:
+      tags: [Ledger & DLQ]
+      summary: Inspect RabbitMQ usage dead-letter queue depth
+      security: [{ AdminToken: [] }]
+      responses:
+        '200': { description: DLQ stats }
+  /api/ledger/dlq/replay:
+    post:
+      tags: [Ledger & DLQ]
+      summary: Replay dead-lettered usage events back to the ledger queue
+      security: [{ AdminToken: [] }]
+      parameters:
+        - in: query
+          name: maxMessages
+          schema: { type: integer, default: 20, maximum: 200 }
+      responses:
+        '200': { description: Replay summary }

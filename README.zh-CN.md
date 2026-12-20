@@ -9,8 +9,8 @@ Redis Lua 两阶段预扣/结算 · SSE 断连防白嫖部分结算 · Java 21 �
 [![CI](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml)
 [![Java 21 + Spring Boot 3.5](https://img.shields.io/badge/Backend-Java%2021%20%2B%20Spring%20Boot%203.5%20%2B%20Spring%20Cloud%202025-6DB33F?logo=springboot&logoColor=white)](pom.xml)
 [![React 19 + TypeScript](https://img.shields.io/badge/Console-React%2019%20%2B%20TypeScript%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
-[![Tests](https://img.shields.io/badge/Tests-65%20单测%20%2B%2018%20真实中间件集成-2EA043)](.github/workflows/ci.yml)
-[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20行覆盖率-79.96%25%20(网关%2084.77%25%20%C2%B7%20计费%2080.40%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
+[![Tests](https://img.shields.io/badge/Tests-79%20单测%20%2B%2018%20IT%20%2B%208%20前端-2EA043)](.github/workflows/ci.yml)
+[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20行覆盖率-75.37%25%20(网关%2085.00%25%20%C2%B7%20公共%2083.72%25%20%C2%B7%20账本%2083.38%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![MySQL 8.4 200K Pagination](https://img.shields.io/badge/20万行深分页-95.2ms%20%E2%86%92%200.05ms-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-2496ED?logo=docker&logoColor=white)](docker/docker-compose.full.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -57,7 +57,7 @@ flowchart TB
     Billing <--> Redis
     Ledger <--> Redis
 
-    Billing -->|"Outbox 可靠投递<br/>+ 60s 延迟回滚守卫"| MQ
+    Billing -->|"Outbox 可靠投递<br/>+ 180s 延迟回滚守卫"| MQ
     MQ -->|"手动 ACK + 死信兜底"| Ledger
 
     Tenant --> MySQL
@@ -69,7 +69,7 @@ flowchart TB
     Ledger -.-> Nacos
 ```
 
-> 完整服务边界、全链路时序图与表结构设计：[docs/architecture.md](docs/architecture.md)。
+> 完整服务边界、全链路时序图与表结构设计：[docs/architecture.md](docs/architecture.md) · OpenAPI 3.0 契约：[docs/openapi.yaml](docs/openapi.yaml) · 架构权衡 ADR 与压测瓶颈复盘：[docs/design-decisions.md](docs/design-decisions.md)。
 
 ---
 
@@ -85,10 +85,10 @@ QuotaFlow 不止步于简单转发代理，而是直面多租户 AI 网关在线
 | **熔断冷却到期瞬间的恢复惊群雪崩** | 冷却 TTL 到期后所有并发请求瞬间打回刚恢复的上游，二次打挂 | Redis 分布式三态熔断器（`CLOSED → OPEN → HALF_OPEN`），半开态通过 `SET NX EX` **全局仅放行 1 个探测请求**，探测失败则指数退避冷却（`30s → 60s → 120s → 240s → 300s`）；**6 并发半开测试**实测 **1 探测 / 5 快速切备** |
 | **大模型超长上下文击穿单维 RPM & 热 Key 打满 Redis** | 单条 80K Token 请求绕过 RPM 限流打爆上游配额；每次鉴权均穿透网络查 Redis | **两阶段 RPM（Lua ZSET 滑窗）+ TPM（Lua O(1) 令牌桶）双维限流**——网关入口基于 `Content-Length` 零拷贝预估准入，结算后回补扣减真实 `completion_tokens`；**Caffeine L1（随机抖动 TTL）+ Redis L2 + Redis Pub/Sub 实时失效广播**（禁用 Key 毫秒级全节点清除 L1） |
 | **并发充值“锁先于事务提交释放”** | 方法级 `@Transactional` 包在 Redisson 锁外层，放锁时尚未提交导致重复入账 | 使用 **Redisson `RLock` 严格包裹 `TransactionTemplate`**（先提交 MySQL、再增量更新 Redis、最后释放锁）+ `topup_ref` 唯一约束；通过 **8 线程并发重复充值真实集成测试** |
-| **上游调用中途宕机导致冻结额度泄漏** | 预扣后服务崩溃，冻结余额无人释放 | 每次预扣同步投递 `ReserveTimeoutEvent` 至 RabbitMQ **TTL+DLX 延迟队列（60s）**；超时后由 `ReserveTimeoutConsumer` 幂等执行 `quota_rollback.lua` 自动退还 |
+| **上游调用中途宕机导致冻结额度泄漏** | 预扣后服务崩溃，冻结余额无人释放 | 每次预扣同步投递 `ReserveTimeoutEvent` 至 RabbitMQ **TTL+DLX 延迟队列（180s）**；超时后由 `ReserveTimeoutConsumer` 幂等执行共享 `quota_rollback.lua`（`ROLLED_BACK_TIMEOUT`）自动退还 |
 | **海量调用账本深分页卡顿** | `ORDER BY occurred_at DESC LIMIT 20 OFFSET 90000` 大量回表丢弃并额外执行 `COUNT(*)` | Flyway V2 建立联合索引 `(tenant_id, id DESC)`，接口改用 **Keyset 游标分页**（`id < cursorId`，`limit+1` 判定 `hasMore`）；MySQL 8.4 **20 万行** `EXPLAIN ANALYZE` 实测 `OFFSET 90K` 从 **95.20 ms（扫 90,020 行）→ 0.050 ms（扫 40 行），提速 1,904x** |
 | **Redis 意外宕机丢 AOF 引发账实偏差** | Redis 热余额与持久账单漂移后难以发现与恢复 | 定时 Checkpoint 将发生变化的 Redis 余额回写 MySQL；提供 `POST /api/billing/wallets/{id}/reconcile?autoRepair=true` 经 OpenFeign 按 `totalTopup - ledgerTotalCost` 核对并锁内一键修平 |
-| **跨微服务异步链路排障盲区** | 跨 HTTP / Feign / RabbitMQ 日志无法关联，缺乏业务黄金指标 | 全链路 **SLF4J MDC**（`requestId`、`tenantId`）贯穿 Gateway → OpenFeign → Billing → RabbitMQ Header → Ledger；四服务全面暴露 **`/actuator/prometheus`** 业务黄金指标（QPS、延迟分桶、Token/消费计数、L1/L2 缓存命中层级、熔断切换与 Outbox 积压） |
+| **跨微服务异步链路排障盲区** | 跨 HTTP / Feign / RabbitMQ 日志无法关联，缺乏业务黄金指标 | 全链路 **SLF4J MDC**（`requestId`、`tenantId`）贯穿 Gateway → OpenFeign → Billing → RabbitMQ Header → Ledger；四服务暴露受保护的 **`/actuator/prometheus`** 黄金指标，并附带开箱即用的 **Prometheus + Grafana** 编排（`docker/docker-compose.observability.yml`） |
 
 ---
 
@@ -112,8 +112,8 @@ QuotaFlow 不止步于简单转发代理，而是直面多租户 AI 网关在线
 
 | 验证维度 | 实测基线 |
 | :--- | :--- |
-| **GitHub Actions 真实容器 CI** | **65 项单元测试 + 18 项真实中间件集成测试（`*IT.java`，共 83 项）全绿通过** |
-| **JaCoCo 合并行覆盖率** | 总计 **79.96%**（`ledger` **85.42%** · `gateway` **84.77%** · `billing` **80.40%** · `common` **78.02%** · `tenant` **71.01%**） |
+| **GitHub Actions 真实容器 CI** | **79 项后端单测 + 18 项真实中间件集成测试（`*IT.java`）+ 8 项前端 Vitest（共 105 项）全绿通过**，含 ESLint 与多目标 Docker 构建验证 |
+| **JaCoCo 合并行覆盖率** | 总计 **75.37%**（`1,888 / 2,505`；`gateway` **85.00%** · `common` **83.72%** · `ledger` **83.38%** · `billing` **73.56%** · `tenant` **63.24%**，`jacoco:check` 模块底线 `>= 60%`） |
 | **MySQL 8.4 20 万行深分页对比** | `OFFSET 90,000`：**95.20 ms**（扫 90,020 行）→ Keyset 游标：**0.050 ms**（扫 40 行），实测提速 **1,904x** |
 | **多梯度并发压测（10 / 25 / 40 并发）** | 单机 Docker + Mock 上游最高 **79.78 req/s**（P95 `171 ms`），每轮实扣合计 == Redis 余额差（**0 误差**） |
 | **生产级故障注入与并发集成验证** | 全部真实中间件通过：**双并发 `SKIP LOCKED` 3+3 零重叠**、**6 并发半开单探测**、**SSE 断连 `PARTIAL` 部分结算**、**Pub/Sub 毫秒级 L1 驱逐**、**O(1) TPM 令牌桶**、**DLQ 安全回放** |
@@ -128,7 +128,12 @@ QuotaFlow 不止步于简单转发代理，而是直面多租户 AI 网关在线
 
 ```bash
 docker compose -f docker/docker-compose.yml -f docker/docker-compose.full.yml up --build -d
+
+# 可选：同时启动 Prometheus (:9090) + 预置 Grafana (:3000) 监控大盘
+docker compose -f docker/docker-compose.yml -f docker/docker-compose.full.yml -f docker/docker-compose.observability.yml up --build -d
 ```
+
+macOS / Linux 可直接使用根目录 [Makefile](Makefile)（`make up` / `make up-observability` / `make verify` / `make e2e` / `make frontend-check` / `make demo`）。
 
 ### 方式二：本地开发启动（JDK 21+ & Docker Desktop）
 
@@ -144,6 +149,7 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.full.yml up
 
 启动完成后访问：
 - **运维控制台**：`http://localhost:8080/`（本地默认管理口令 `qf_admin_local_2026`，配置见 [`.env.example`](.env.example)）
+- **Grafana / Prometheus**（启用监控编排后）：`http://localhost:3000/`（`admin` / `quotaflow_grafana`，默认开启匿名只读）· `http://localhost:9090/`
 - **Nacos 注册中心**：`http://localhost:8848/nacos`
 - **RabbitMQ 控制台**：`http://localhost:15672`（账号 `quotaflow` / 密码 `quotaflow_mq_pass`）
 
@@ -153,8 +159,9 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.full.yml up
 # 全量单测 + 真实中间件集成测试 + JaCoCo 覆盖率报告
 .\mvnw.cmd verify -Pintegration-tests -B
 
-# 全链路 E2E 验收（管理鉴权 / 模型发现 / SSE 流式 / 409 幂等 / 故障切换 / 全挂回滚 / 429 限流 / 异步账本）
+# 全链路 E2E 验收（PowerShell / Bash 双版本）
 .\scripts\verify-e2e.ps1
+# macOS / Linux: bash ./scripts/verify-e2e.sh
 
 # 20 万行 MySQL 8.4 深分页对比（OFFSET vs Keyset 游标 + EXPLAIN ANALYZE，自动清理测试数据）
 .\scripts\bench-deep-pagination.ps1
@@ -200,12 +207,16 @@ QuotaFlow/
 ├── quotaflow-billing-service/  # 两阶段 Redis Lua 计费、SSE 代理、渠道熔断、Outbox 补偿、Redisson 对账
 ├── quotaflow-ledger-service/   # 双层幂等 MQ 消费、TTL+DLX 超时回滚、Keyset 游标深分页账本与告警
 ├── frontend/                   # React 19 + TypeScript + Vite 控制台（构建产出直出至网关静态目录）
-├── docker/                     # docker-compose.yml（中间件）& docker-compose.full.yml（全栈容器化）
-├── scripts/                    # 启停、E2E 验收、并发资金压测、20 万行 MySQL 深分页对比脚本
+├── docker/                     # 中间件、全栈及 Prometheus/Grafana 监控编排
+├── scripts/                    # 启停、E2E（PowerShell + Bash）、压测与 20 万行深分页脚本
 ├── examples/                   # OpenAI 协议 Python 直连示例（非流式 + SSE）
-├── Dockerfile                  # 参数化多阶段构建模板（构建全部 4 个微服务镜像）
+├── Dockerfile                  # 多目标构建模板（backend 无前端构建开销 + gateway 含控制台）
+├── Makefile                    # 跨平台快捷命令
+├── CHANGELOG.md                # v1.0.0 版本变更日志
 └── docs/
     ├── architecture.md               # 服务边界、全链路时序图与数据库隔离设计
+    ├── design-decisions.md           # 架构权衡 ADR 与压测瓶颈复盘
+    ├── openapi.yaml                  # OpenAPI 3.0.3 接口契约
     ├── benchmarks/BENCHMARK.md       # 实测压测、20 万行 SQL 调优与覆盖率报告
     └── assets/                       # 控制台亮/暗双主题预览图
 ```

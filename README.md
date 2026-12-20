@@ -9,8 +9,8 @@ Two-Phase Redis Lua Reserve/Settle · SSE Anti-Free-Ride Partial Billing · Java
 [![CI](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml)
 [![Java 21 + Spring Boot 3.5](https://img.shields.io/badge/Backend-Java%2021%20%2B%20Spring%20Boot%203.5%20%2B%20Spring%20Cloud%202025-6DB33F?logo=springboot&logoColor=white)](pom.xml)
 [![React 19 + TypeScript](https://img.shields.io/badge/Console-React%2019%20%2B%20TypeScript%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
-[![Tests](https://img.shields.io/badge/Tests-65%20Unit%20%2B%2018%20Real--Middleware%20IT-2EA043)](.github/workflows/ci.yml)
-[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20Line-79.96%25%20(Gateway%2084.77%25%20%C2%B7%20Billing%2080.40%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
+[![Tests](https://img.shields.io/badge/Tests-79%20Unit%20%2B%2018%20IT%20%2B%208%20Frontend-2EA043)](.github/workflows/ci.yml)
+[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20Line-75.37%25%20(Gateway%2085.00%25%20%C2%B7%20Common%2083.72%25%20%C2%B7%20Ledger%2083.38%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![MySQL 8.4 200K Pagination](https://img.shields.io/badge/200K%20Deep%20Pagination-95.2ms%20%E2%86%92%200.05ms-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-2496ED?logo=docker&logoColor=white)](docker/docker-compose.full.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -57,7 +57,7 @@ flowchart TB
     Billing <--> Redis
     Ledger <--> Redis
 
-    Billing -->|"Outbox UsageSettledEvent<br/>+ 60s Delay Rollback Guard"| MQ
+    Billing -->|"Outbox UsageSettledEvent<br/>+ 180s Delay Rollback Guard"| MQ
     MQ -->|"Manual ACK + DLQ"| Ledger
 
     Tenant --> MySQL
@@ -69,7 +69,7 @@ flowchart TB
     Ledger -.-> Nacos
 ```
 
-> Full service boundaries, sequence diagram, Lua scripts, and schema design: [docs/architecture.md](docs/architecture.md).
+> Full service boundaries, sequence diagram, Lua scripts, and schema design: [docs/architecture.md](docs/architecture.md) · OpenAPI 3.0 spec: [docs/openapi.yaml](docs/openapi.yaml) · ADRs & bottleneck analysis: [docs/design-decisions.md](docs/design-decisions.md).
 
 ---
 
@@ -85,10 +85,10 @@ Rather than stopping at a basic reverse proxy, QuotaFlow directly solves ten rea
 | **Circuit-breaker recovery thundering herd** | Cooldown TTL expires → 100 concurrent requests stampede a half-dead upstream simultaneously | Distributed 3-state circuit breaker (`CLOSED → OPEN → HALF_OPEN`) using Redis `SET NX EX` single-probe lease + exponential backoff cooldown (`30s → 60s → 120s → 240s → 300s`); **6 concurrent threads in `HALF_OPEN`** yield **exactly 1 probe / 5 fast failovers** |
 | **LLM burst bypasses RPM-only limits & hot-key Redis pressure** | A single 80K-token Agent prompt blows past RPM-only limits; every request hits Redis over network RTT | **Two-stage RPM (Lua ZSET sliding window) + TPM (Lua O(1) token bucket)** — zero-copy `Content-Length` edge admission + exact post-settlement `completion_tokens` deduction; **Caffeine L1 (jittered TTL) + Redis L2 + Redis Pub/Sub** key-revocation broadcast (<500ms cross-pod L1 eviction) |
 | **Lock-before-commit race on concurrent top-ups** | `@Transactional` wraps Redisson `RLock`, releasing the lock before MySQL commits | Redisson `RLock` strictly wraps programmatic `TransactionTemplate` (MySQL commits *before* Redis increments and lock releases) + unique `topup_ref`; verified under **8-thread concurrent duplicate top-up IT** |
-| **Orphaned frozen quota on mid-flight crash** | Process crashes during upstream LLM call; reserved budget is leaked forever | Every reservation publishes a `ReserveTimeoutEvent` into a RabbitMQ **TTL + DLX delay queue (60s)**; `ReserveTimeoutConsumer` runs idempotent `quota_rollback.lua` to refund any unsettled lock |
+| **Orphaned frozen quota on mid-flight crash** | Process crashes during upstream LLM call; reserved budget is leaked forever | Every reservation publishes a `ReserveTimeoutEvent` into a RabbitMQ **TTL + DLX delay queue (180s)**; `ReserveTimeoutConsumer` runs shared `quota_rollback.lua` (`ROLLED_BACK_TIMEOUT`) to refund any unsettled lock |
 | **Deep-offset pagination slowdown on audit ledgers** | `ORDER BY occurred_at DESC LIMIT 20 OFFSET 90000` scans & discards 90K rows + runs `COUNT(*)` | Composite Flyway V2 indexes `(tenant_id, id DESC)` + **Keyset cursor pagination** (`id < cursorId`, `limit+1` `hasMore`); MySQL 8.4 `EXPLAIN ANALYZE` on **200K interleaved rows** drops `OFFSET 90K` from **95.20 ms (90,020 rows) → 0.050 ms (40 rows) — 1,904× faster** |
 | **Redis AOF loss / hot-cold balance drift** | Hot Redis balance diverges silently from durable MySQL ledgers | Scheduled Redis→MySQL checkpointing + `POST /api/billing/wallets/{id}/reconcile?autoRepair=true` verifying `totalTopup - ledgerTotalCost` via OpenFeign and repairing both MySQL & Redis atomically under Redisson lock |
-| **Blind production debugging across async services** | No unified trace ID across HTTP/Feign/MQ logs or business Golden Signal metrics | End-to-end **SLF4J MDC** (`requestId`, `tenantId`) across Gateway → OpenFeign → Billing → RabbitMQ headers → Ledger + **`/actuator/prometheus`** Golden Signals (`quotaflow_chat_requests_total`, latency histograms, `quotaflow_tokens_total`, L1/L2 cache tiers, circuit transitions, outbox backlog) |
+| **Blind production debugging across async services** | No unified trace ID across HTTP/Feign/MQ logs or business Golden Signal metrics | End-to-end **SLF4J MDC** (`requestId`, `tenantId`) across Gateway → OpenFeign → Billing → RabbitMQ headers → Ledger + hardened **`/actuator/prometheus`** Golden Signals + ready-to-run **Prometheus & Grafana** observability stack (`docker/docker-compose.observability.yml`) |
 
 ---
 
@@ -112,8 +112,8 @@ All numbers are reproducible locally and verified automatically in [GitHub Actio
 
 | Verification Item | Measured Baseline |
 | :--- | :--- |
-| **Automated CI Test Gate** | **65 unit tests + 18 real-middleware integration tests** (`*IT.java`, total 83) — 100% passing |
-| **JaCoCo Merged Line Coverage** | **79.96% overall** (`ledger` **85.42%** · `gateway` **84.77%** · `billing` **80.40%** · `common` **78.02%** · `tenant` **71.01%**) |
+| **Automated CI Test Gate** | **79 backend unit + 18 real-middleware ITs (`*IT.java`) + 8 frontend Vitest = 105 passing** (plus ESLint & multi-target Docker builds) |
+| **JaCoCo Merged Line Coverage** | **75.37% overall** (`1,888 / 2,505`; `gateway` **85.00%** · `common` **83.72%** · `ledger` **83.38%** · `billing` **73.56%** · `tenant` **63.24%**, `jacoco:check >= 60%` per module) |
 | **MySQL 8.4 Deep Pagination (200K Rows)** | `OFFSET 90,000`: **95.20 ms** (`90,020` rows) → Keyset `id < cursorId`: **0.050 ms** (`40` rows) (**1,904× speedup**) |
 | **Multi-Concurrency Consistency (10 / 25 / 40c)** | Up to **79.78 req/s** (`P95 171 ms` on single-host Docker + mock upstream); **0 micro-USD drift** across every tier |
 | **Production Fault-Injection ITs** | Concurrency-verified: **3+3 disjoint `SKIP LOCKED` Outbox**, **1/6 single `HALF_OPEN` probe**, **SSE `PARTIAL` billing**, **Pub/Sub L1 eviction**, **O(1) TPM bucket**, **DLQ replay** |
@@ -128,7 +128,12 @@ All numbers are reproducible locally and verified automatically in [GitHub Actio
 
 ```bash
 docker compose -f docker/docker-compose.yml -f docker/docker-compose.full.yml up --build -d
+
+# Optional: include Prometheus (:9090) + pre-provisioned Grafana (:3000) dashboard
+docker compose -f docker/docker-compose.yml -f docker/docker-compose.full.yml -f docker/docker-compose.observability.yml up --build -d
 ```
+
+On macOS / Linux, a root [Makefile](Makefile) wraps common tasks (`make up`, `make up-observability`, `make verify`, `make e2e`, `make frontend-check`, `make demo`).
 
 ### Option 2: Local Dev Stack (JDK 21+ & Docker Desktop)
 
@@ -144,6 +149,7 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.full.yml up
 
 Once running:
 - **Web Console**: `http://localhost:8080/` (default local admin token: `qf_admin_local_2026`, configurable via `QF_ADMIN_TOKEN` in [`.env.example`](.env.example))
+- **Grafana / Prometheus** (when using observability overlay): `http://localhost:3000/` (`admin` / `quotaflow_grafana`, anonymous Viewer enabled) · `http://localhost:9090/`
 - **Nacos Console**: `http://localhost:8848/nacos`
 - **RabbitMQ Management**: `http://localhost:15672` (`quotaflow` / `quotaflow_mq_pass`)
 
@@ -153,8 +159,9 @@ Once running:
 # Full unit + real-middleware integration suite + JaCoCo coverage
 .\mvnw.cmd verify -Pintegration-tests -B
 
-# End-to-end verification (admin auth, /v1/models, SSE stream, 409 idempotency, failover, rollback, 429 RPM, async ledger)
+# End-to-end verification (PowerShell or Bash)
 .\scripts\verify-e2e.ps1
+# macOS / Linux: bash ./scripts/verify-e2e.sh
 
 # 200K-row MySQL 8.4 deep-pagination benchmark (OFFSET vs Keyset + EXPLAIN ANALYZE, auto-cleans synthetic rows)
 .\scripts\bench-deep-pagination.ps1
@@ -200,12 +207,16 @@ QuotaFlow/
 ├── quotaflow-billing-service/  # 2-phase Redis Lua billing, SSE proxy, circuit cooldown, Outbox relay, Redisson reconcile
 ├── quotaflow-ledger-service/   # Dual-idempotent RabbitMQ consumer, TTL+DLX delay rollback, Keyset deep-paging ledger
 ├── frontend/                   # React 19 + TypeScript + Vite console (builds into gateway static resources)
-├── docker/                     # docker-compose.yml (middleware) & docker-compose.full.yml (full-stack overlay)
-├── scripts/                    # Lifecycle scripts, E2E verification, load test, and 200K MySQL pagination benchmark
+├── docker/                     # Middleware, full-stack & Prometheus/Grafana observability overlays
+├── scripts/                    # Lifecycle, E2E (PowerShell + Bash), load test & 200K pagination scripts
 ├── examples/                   # OpenAI-compatible Python client demo (JSON + SSE)
-├── Dockerfile                  # Parameterized multi-stage build for all 4 Java microservices
+├── Dockerfile                  # Multi-target build (backend without frontend overhead + gateway)
+├── Makefile                    # Cross-platform shortcuts for Docker, Maven, E2E & frontend checks
+├── CHANGELOG.md                # Release notes starting at v1.0.0
 └── docs/
-    ├── architecture.md               # Service boundaries, request sequence diagram & schema design
+    ├── architecture.md               # Service boundaries, sequence diagram & DB isolation
+    ├── design-decisions.md           # ADRs & single-host load-test bottleneck analysis
+    ├── openapi.yaml                  # OpenAPI 3.0.3 contract specification
     ├── benchmarks/BENCHMARK.md       # Verified load test, 200K SQL EXPLAIN ANALYZE & coverage report
     └── assets/                       # Console UI preview screenshots
 ```
