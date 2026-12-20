@@ -13,7 +13,6 @@ Two-Phase Redis Lua Reserve/Settle · SSE Anti-Free-Ride Partial Billing · Java
 [![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20Line-75.55%25%20(Gateway%2085.00%25%20%C2%B7%20Common%2083.72%25%20%C2%B7%20Ledger%2083.38%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![MySQL 8.4 200K Pagination](https://img.shields.io/badge/200K%20Deep%20Pagination-95.2ms%20%E2%86%92%200.05ms-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-2496ED?logo=docker&logoColor=white)](docker/docker-compose.full.yml)
-[![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages%20(Interactive)-2563EB?logo=githubpages&logoColor=white)](https://zhe-fang.github.io/QuotaFlow/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -93,9 +92,7 @@ Rather than stopping at a basic reverse proxy, QuotaFlow directly solves ten rea
 
 ---
 
-## Console Previews & Live Demo
-
-> **[Launch Interactive Browser Demo](https://zhe-fang.github.io/QuotaFlow/)** (zero-install static preview powered by an in-memory mock interceptor supporting SSE streaming, failover, rollback, top-up, and reconciliation — enable GitHub Pages via *GitHub Actions* in repository Settings).
+## Console Previews
 
 | End-to-End Interactive Walkthrough (Overview → SSE Stream → Backup Failover → Dark Ledger → Trace Drawer) |
 | :---: |

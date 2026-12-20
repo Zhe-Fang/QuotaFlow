@@ -13,7 +13,6 @@ Redis Lua 两阶段预扣/结算 · SSE 断连防白嫖部分结算 · Java 21 �
 [![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20行覆盖率-75.55%25%20(网关%2085.00%25%20%C2%B7%20公共%2083.72%25%20%C2%B7%20账本%2083.38%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![MySQL 8.4 200K Pagination](https://img.shields.io/badge/20万行深分页-95.2ms%20%E2%86%92%200.05ms-2EA043)](docs/benchmarks/BENCHMARK.md)
 [![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-2496ED?logo=docker&logoColor=white)](docker/docker-compose.full.yml)
-[![Live Demo](https://img.shields.io/badge/在线预览-GitHub%20Pages%20(交互式)-2563EB?logo=githubpages&logoColor=white)](https://zhe-fang.github.io/QuotaFlow/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -93,9 +92,7 @@ QuotaFlow 不止步于简单转发代理，而是直面多租户 AI 网关在线
 
 ---
 
-## 控制台预览与在线演示
-
-> **[打开浏览器交互式预览](https://zhe-fang.github.io/QuotaFlow/)**（免安装纯前端内存模拟模式，支持 SSE 流式输出、主备切换、全挂回滚、充值与对账演示；在仓库 Settings → Pages 中将 Source 设为 *GitHub Actions* 即可自动部署）。
+## 控制台预览
 
 | 全链路交互动图（总览仪表盘 → SSE 流式调用 → 主备切流 → 暗色账本 → 请求明细抽屉） |
 | :---: |

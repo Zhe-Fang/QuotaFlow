@@ -6,7 +6,7 @@ All notable changes to **QuotaFlow** are documented in this file.
 
 ### Added
 - **Billing L1 Caffeine Model Route Cache + Redis Pub/Sub Invalidation**: Added `ModelRouteCacheService` (30s TTL, toggleable via `QF_ROUTE_CACHE_ENABLED`) and `RouteCachePubSubConfig` subscribing to `qf:pubsub:model-route:invalidate`; `tenant-service` publishes targeted or wildcard invalidations after pricing/channel commits. Real before/after benchmarks show **99.2% L1 hit rate** (`133 -> 1` Feign calls), raising 40c throughput from `67.34 -> 91.52 req/s` (**+35.9%**) and lowering P95 latency from `246 -> 147 ms` (**-40.2%**) with zero micro-USD drift.
-- **Interactive Static Preview Mode & GitHub Pages Workflow**: Added `frontend/src/api/demoMock.ts` (in-memory mock supporting SSE streaming, failover, rollback, top-up, reconciliation, and CRUD), `npm run build:demo`, and `.github/workflows/pages.yml` (`https://zhe-fang.github.io/QuotaFlow/`).
+- **Interactive Static Preview Mode**: Added `frontend/src/api/demoMock.ts` (in-memory mock supporting SSE streaming, failover, rollback, top-up, reconciliation, and CRUD) and `npm run build:demo` for local static console previews.
 - **Visual Portfolio Assets**: Captured live 5-frame interactive walkthrough GIF (`docs/assets/quotaflow-demo.gif`) and real Prometheus + Grafana observability dashboard screenshot (`docs/assets/grafana-observability.png`, 10/11 panels populated with live scraped metrics).
 
 ### Fixed
