@@ -15,7 +15,7 @@ Redis Lua 两阶段计费 · SSE 断连按实结算 · Outbox 可靠账本 · Ke
 
 [English](README.md) | **简体中文**
 
-[端到端演示](#端到端演示) · [一次请求怎么流转](#一次请求怎么流转) · [控制台与监控](#控制台与可观测性) · [实测基准](#实测基准与-ci-门禁) · [快速启动](#快速启动)
+[端到端演示](#端到端演示) · [一次请求怎么流转](#一次请求怎么流转) · [控制台与监控](#控制台与可观测性) · [实测基准](#实测基准与-ci-门禁) · [与 DataPilot 联动](#与-datapilot-联动接入) · [快速启动](#快速启动)
 
 </div>
 
@@ -176,18 +176,42 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-### 配套项目：DataPilot（协议兼容对接示例）
+---
 
-QuotaFlow 面向配套数据分析 Agent 项目 **[DataPilot](https://github.com/Zhe-Fang/DataPilot)**（支持 Tool Calling 与 Prompt Cache 统计）提供兼容 OpenAI 协议的网关与计量入口。在 DataPilot 的 `.env` 中填入以下配置即可对接本地 QuotaFlow：
+## 与 DataPilot 联动接入
+
+QuotaFlow 已与配套数据分析 Agent 项目 **[DataPilot](https://github.com/Zhe-Fang/DataPilot)** 完成面向真实 **DeepSeek（`deepseek-flash`）** 上游的端到端联合验收（禁用 Mock 渠道、不使用 Pro 模型）。
+
+```text
+DataPilot 智能分析 → QuotaFlow 网关 → DeepSeek 真实推理 → DSL / 断网 Python 沙箱 → Token 计量与零漂移账本
+```
+
+![DataPilot × QuotaFlow 联合演示](docs/assets/datapilot-quotaflow-demo.gif)
+
+| 验收维度 | 真实联调实测结果 |
+|---|---|
+| 路由与实际消耗 | **16 / 16** 请求命中 `deepseek-live`，实扣 **`10,465 μUSD`（`$0.010465` / 上限 `$0.15`）** |
+| 账实一致性 | `0` 缺失 / `0` 重复 / **`driftMicroUsd = 0`**（`$0.15 → $0.139535`，Redis / MySQL / 账本一致） |
+| 独立 SSE 与沙箱 | 单独验证 1 笔 `stream=true`（`23` 个分片，`15 μUSD`）；**20/20** `agent-sandbox:m1` 容器 `exit=0`、`cleanup=true` |
+| 三方费用区分 | DataPilot 浮点估算 `$0.01045020` vs QuotaFlow 整数 `ceil` `10,465 μUSD`（`+14.80 μUSD`）；未拉取厂商账单（表价未含缓存折扣） |
+| 如实保留的问题 | 财报 Q1 因模型使用 `lt` 而非 `lte` 漏计 `2025-11-02` 当日 `2025Q3`（由 DataPilot 独立跟进修复与复测）；销售 3 题数值全部匹配（`6` 单、中位 `300,000`、P90 `450,000`） |
+
+> **完整公开报告**：见 [`docs/datapilot-joint-eval.md`](docs/datapilot-joint-eval.md)（两个仓库共同引用的单一事实源），含全量 16 笔 `X-Request-Id` 对账表、与历史直连基线的对比以及统计口径说明（客户端与服务端计时差、缓存命中率归因边界与 `N=1` 采样随机性说明）。
+
+DataPilot 接入本地 QuotaFlow 网关的 `.env` 参考配置：
 
 ```env
 AGENT_LLM_ENABLED=true
-AGENT_LLM_BASE_URL=http://localhost:8080/v1
-AGENT_LLM_API_KEY=qf_live_datapilot_demo_key_2026
+AGENT_LLM_BASE_URL=http://127.0.0.1:8080/v1
+AGENT_LLM_API_KEY=<dedicated-quotaflow-tenant-key>
 AGENT_LLM_MODEL=deepseek-flash
+AGENT_LLM_TOOL_CALLING=true
+AGENT_LLM_DISABLE_THINKING=true
+AGENT_LLM_INPUT_PRICE_PER_1M_USD=0.15
+AGENT_LLM_OUTPUT_PRICE_PER_1M_USD=0.45
 ```
 
-> *对接说明*：QuotaFlow 默认配置内置 `mock://` 上游，且 DataPilot 默认将未配置单价的 `localhost` 模型视作免费端点（如需在 DataPilot 侧同步统计本地端点预算成本，请显式配置 `AGENT_LLM_INPUT_PRICE_PER_1M_USD` 与 `AGENT_LLM_OUTPUT_PRICE_PER_1M_USD`）；接入真实大模型只需在 QuotaFlow 控制台新增真实 OpenAI 兼容上游渠道。
+> *对接说明*：QuotaFlow 默认配置内置 `mock://` 上游，跑真实推理需禁用 Mock 并注册真实 OpenAI 兼容渠道；经本机 `127.0.0.1` 网关访问付费模型时，须显式配置输入/输出单价，DataPilot 才会启用本地预算估算。
 
 ---
 
@@ -211,8 +235,9 @@ QuotaFlow/
     ├── architecture.md         # 全链路时序图、服务边界与三库隔离
     ├── design-decisions.md     # 架构权衡 ADR（含 ADR-007 跨存储一致性窗口）与瓶颈复盘
     ├── openapi.yaml            # OpenAPI 3.0.3 接口契约
+    ├── datapilot-joint-eval.md # DataPilot × DeepSeek 真实联调报告与 16 笔全量对账
     ├── benchmarks/BENCHMARK.md # 压测、路由缓存优化对比、20 万行 SQL 与覆盖率报告
-    └── assets/                 # 演示动图、控制台截图与 Grafana 实时大盘
+    └── assets/                 # 演示动图、控制台截图、联调素材与 Grafana 实时大盘
 ```
 
 ## License

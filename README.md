@@ -15,7 +15,7 @@ Two-phase Redis Lua billing · SSE partial metering · Outbox & DLX recovery · 
 
 **English** | [简体中文](README.zh-CN.md)
 
-[End-to-end demo](#end-to-end-demo) · [How a request flows](#how-a-request-flows) · [Console & observability](#console--observability) · [Benchmarks](#verified-benchmarks--ci-gate) · [Quick start](#quick-start)
+[End-to-end demo](#end-to-end-demo) · [How a request flows](#how-a-request-flows) · [Console & observability](#console--observability) · [Benchmarks](#verified-benchmarks--ci-gate) · [Works with DataPilot](#works-with-datapilot) · [Quick start](#quick-start)
 
 </div>
 
@@ -176,18 +176,42 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-### Companion project: DataPilot (protocol-compatible config)
+---
 
-QuotaFlow is designed to pair with **[DataPilot](https://github.com/Zhe-Fang/DataPilot)** (a local-first data analysis agent with Tool Calling and Prompt Cache reporting). Example `.env` configuration to point DataPilot at a local QuotaFlow gateway:
+## Works with DataPilot
+
+QuotaFlow has been verified end to end with **[DataPilot](https://github.com/Zhe-Fang/DataPilot)** (a local-first data analysis agent) routed through a real **DeepSeek (`deepseek-flash`)** upstream channel — no mock channels, no Pro model.
+
+```text
+DataPilot → QuotaFlow Gateway → DeepSeek (deepseek-flash) → DSL / Isolated Python Sandbox → Token Metering & Zero-Drift Ledger
+```
+
+![DataPilot × QuotaFlow Joint Demo](docs/assets/datapilot-quotaflow-demo.gif)
+
+| Metric | Verified Joint Eval Result |
+|---|---|
+| Routing & spend | **16 / 16** requests via `deepseek-live` (`$0.010465` / `10,465 μUSD` settled; cap `$0.15`) |
+| Reconciliation | `0` missing / `0` duplicate / **`driftMicroUsd = 0`** (`$0.15 → $0.139535` across Redis, MySQL & Ledger) |
+| Standalone SSE & sandbox | 1 `stream=true` call verified (`23` chunks, `15 μUSD`) + **20/20** `agent-sandbox:m1` containers `exit=0`, `cleanup=true` |
+| Billing separation | DataPilot float est. `$0.01045020` vs QuotaFlow integer `ceil` `10,465 μUSD` (`+14.80 μUSD`); provider invoice not fetched (cache discount excluded from table rate) |
+| Candid finding (preserved) | Stage 1A Q1 missed `2025Q3` disclosed on `2025-11-02` due to `lt` vs `lte` in LLM tool args (tracked in DataPilot); Stage 2 matched all 3 sales questions (`6` orders, median `300,000`, P90 `450,000`) |
+
+> **Full report & methodology**: See [`docs/datapilot-joint-eval.md`](docs/datapilot-joint-eval.md) for the complete 16-call `X-Request-Id` reconciliation table, historical baseline comparison, and statistical rigor notes (client-vs-server timer difference, cache-hit attribution, and `N=1` sampling caveats).
+
+Example DataPilot `.env` configuration targeting a local QuotaFlow gateway:
 
 ```env
 AGENT_LLM_ENABLED=true
-AGENT_LLM_BASE_URL=http://localhost:8080/v1
-AGENT_LLM_API_KEY=qf_live_datapilot_demo_key_2026
+AGENT_LLM_BASE_URL=http://127.0.0.1:8080/v1
+AGENT_LLM_API_KEY=<dedicated-quotaflow-tenant-key>
 AGENT_LLM_MODEL=deepseek-flash
+AGENT_LLM_TOOL_CALLING=true
+AGENT_LLM_DISABLE_THINKING=true
+AGENT_LLM_INPUT_PRICE_PER_1M_USD=0.15
+AGENT_LLM_OUTPUT_PRICE_PER_1M_USD=0.45
 ```
 
-> *Integration note*: QuotaFlow ships with built-in `mock://` upstreams by default, and DataPilot treats unpriced `localhost` endpoints as free unless `AGENT_LLM_INPUT_PRICE_PER_1M_USD` and `AGENT_LLM_OUTPUT_PRICE_PER_1M_USD` are explicitly configured. To run real paid/live agent workloads end to end, register a live OpenAI-compatible upstream channel in QuotaFlow's console.
+> *Integration note*: QuotaFlow ships with built-in `mock://` upstreams by default; disable mock channels and register a live OpenAI-compatible channel for real inference. Explicit `INPUT`/`OUTPUT` prices are required so DataPilot bills loopback `127.0.0.1` calls instead of treating them as free.
 
 ---
 
@@ -211,8 +235,9 @@ QuotaFlow/
     ├── architecture.md         # Sequence diagram, service boundaries & DB isolation
     ├── design-decisions.md     # ADRs (incl. ADR-007 consistency window) & bottleneck analysis
     ├── openapi.yaml            # OpenAPI 3.0.3 API specification
+    ├── datapilot-joint-eval.md # Real DataPilot × DeepSeek joint evaluation & 16-call reconciliation
     ├── benchmarks/BENCHMARK.md # Load test, route-cache Before/After, 200K SQL & coverage report
-    └── assets/                 # Demo GIF, console previews & Grafana screenshot
+    └── assets/                 # Demo GIFs, console previews, joint-eval & Grafana screenshots
 ```
 
 ## License
