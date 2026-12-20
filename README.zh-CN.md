@@ -193,7 +193,7 @@ DataPilot 智能分析 → QuotaFlow 网关 → DeepSeek 真实推理 → DSL / 
 | 路由与实际消耗 | **16 / 16** 请求命中 `deepseek-live`，实扣 **`10,465 μUSD`（`$0.010465` / 上限 `$0.15`）** |
 | 账实一致性 | `0` 缺失 / `0` 重复 / **`driftMicroUsd = 0`**（`$0.15 → $0.139535`，Redis / MySQL / 账本一致） |
 | 独立 SSE 与沙箱 | 单独验证 1 笔 `stream=true`（`23` 个分片，`15 μUSD`）；**20/20** `agent-sandbox:m1` 容器 `exit=0`、`cleanup=true` |
-| 三方费用区分 | DataPilot 浮点估算 `$0.01045020` vs QuotaFlow 整数 `ceil` `10,465 μUSD`（`+14.80 μUSD`）；未拉取厂商账单（表价未含缓存折扣） |
+| 三方费用区分 | 未取整表价估算 `$0.01045020`（15 次 DataPilot `Decimal` 估算 `$0.01043640` + 1 次独立 SSE `$0.00001380`）vs QuotaFlow 整数 `ceil` `10,465 μUSD`（`+14.80 μUSD`）；未拉取厂商账单（表价未含缓存折扣） |
 | 如实保留的问题 | 财报 Q1 因模型使用 `lt` 而非 `lte` 漏计 `2025-11-02` 当日 `2025Q3`（由 DataPilot 独立跟进修复与复测）；销售 3 题数值全部匹配（`6` 单、中位 `300,000`、P90 `450,000`） |
 
 > **完整公开报告**：见 [`docs/datapilot-joint-eval.md`](docs/datapilot-joint-eval.md)（两个仓库共同引用的单一事实源），含全量 16 笔 `X-Request-Id` 对账表、与历史直连基线的对比以及统计口径说明（客户端与服务端计时差、缓存命中率归因边界与 `N=1` 采样随机性说明）。

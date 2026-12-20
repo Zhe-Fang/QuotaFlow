@@ -193,7 +193,7 @@ DataPilot → QuotaFlow Gateway → DeepSeek (deepseek-flash) → DSL / Isolated
 | Routing & spend | **16 / 16** requests via `deepseek-live` (`$0.010465` / `10,465 μUSD` settled; cap `$0.15`) |
 | Reconciliation | `0` missing / `0` duplicate / **`driftMicroUsd = 0`** (`$0.15 → $0.139535` across Redis, MySQL & Ledger) |
 | Standalone SSE & sandbox | 1 `stream=true` call verified (`23` chunks, `15 μUSD`) + **20/20** `agent-sandbox:m1` containers `exit=0`, `cleanup=true` |
-| Billing separation | DataPilot float est. `$0.01045020` vs QuotaFlow integer `ceil` `10,465 μUSD` (`+14.80 μUSD`); provider invoice not fetched (cache discount excluded from table rate) |
+| Billing separation | Unrounded table-rate est. `$0.01045020` (15 DataPilot `Decimal` calls `$0.01043640` + 1 standalone SSE `$0.00001380`) vs QuotaFlow integer `ceil` `10,465 μUSD` (`+14.80 μUSD`); provider invoice not fetched (cache discount excluded from table rate) |
 | Candid finding (preserved) | Stage 1A Q1 missed `2025Q3` disclosed on `2025-11-02` due to `lt` vs `lte` in LLM tool args (tracked in DataPilot); Stage 2 matched all 3 sales questions (`6` orders, median `300,000`, P90 `450,000`) |
 
 > **Full report & methodology**: See [`docs/datapilot-joint-eval.md`](docs/datapilot-joint-eval.md) for the complete 16-call `X-Request-Id` reconciliation table, historical baseline comparison, and statistical rigor notes (client-vs-server timer difference, cache-hit attribution, and `N=1` sampling caveats).

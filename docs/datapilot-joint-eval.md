@@ -112,11 +112,9 @@ Dataset: synthetic `channel-sales.csv` (54 rows, 18 refunded), run in a fresh se
 | Live `150/450` (gateway `ceil`) | 6,214 μUSD *(simulated on historical usage)* | **5,254 μUSD** *(actual settled)* |
 | Avg. gateway / client timer (Stage 2) | — | `2,052.7 ms` / `2,119.3 ms` *(diff: `66.6 ms`)* |
 
-````carousel
-![Stage 2 Q0 monthly sales chart](assets/joint-eval/stage2-sales-q0-chart.png)
-<!-- slide -->
-![Stage 2 Q2 isolated Docker Python sandbox](assets/joint-eval/stage2-sales-q2.png)
-````
+| Stage 2 Q0: Monthly sales trend & chart | Stage 2 Q2: Isolated Docker Python sandbox |
+|---|---|
+| ![Stage 2 Q0 monthly sales chart](assets/joint-eval/stage2-sales-q0-chart.png) | ![Stage 2 Q2 isolated Docker Python sandbox](assets/joint-eval/stage2-sales-q2.png) |
 
 ---
 
@@ -127,8 +125,8 @@ To avoid over-claiming from a single real-model evaluation run, four caveats mus
 1. **Client-vs-server timer difference (`66.6 ms` / `65.6 ms`)**: In Stage 2, mean client-measured duration minus mean gateway-logged duration is `2,119.3 − 2,052.7 = 66.6 ms` (Stage 1A: `1,626.8 − 1,561.2 = 65.6 ms`). This figure is strictly a **client-vs-server timer difference** spanning loopback HTTP/TCP, JSON serialization, gateway auth/Lua/settlement outside the upstream timer, and clock boundaries. It is **not** a controlled A/B latency comparison against direct DeepSeek.
 2. **Cache hit rate cannot be attributed to the gateway**: The `72.70%` vs `67.78%` cache hit rate difference depends on upstream KV-cache state, call ordering, and prompt trajectory length. What this run actually verifies is that QuotaFlow **transparently passes through** `prompt_cache_hit_tokens` and `prompt_tokens_details.cached_tokens` (always **single-counted**, never summed).
 3. **Three-way billing must remain separated**:
-   - **DataPilot continuous float estimate** (`$0.01045020` across 16 calls at `$0.15 / $0.45` per 1M tokens) uses exact decimal multiplication with no per-call rounding.
-   - **QuotaFlow tenant ledger settlement** (`10,465 μUSD` = `$0.010465`) applies integer `ceil(prompt × inPrice / 1000) + ceil(completion × outPrice / 1000)` per call, adding **`+14.80 μUSD` (`+0.14%`)** over continuous float. QuotaFlow currently bills at the **configured table rate without applying upstream cache discounts**.
+   - **Unrounded Table-Rate Estimate (exact `Decimal`)**: `$0.01045020` total across all 16 calls at `$0.15 / $0.45` per 1M tokens — comprising **15 DataPilot Agent calls (`$0.01043640`)** plus **1 standalone SSE call (`$0.00001380`)**, with no per-call rounding.
+   - **QuotaFlow tenant ledger settlement** (`10,465 μUSD` = `$0.010465`) applies integer `ceil(prompt × inPrice / 1000) + ceil(completion × outPrice / 1000)` per call, adding **`+14.80 μUSD` (`+0.14%`)** over the unrounded table-rate estimate. QuotaFlow currently bills at the **configured table rate without applying upstream cache discounts**.
    - **DeepSeek upstream provider invoice** was not fetched programmatically via a provider billing API in this test; actual vendor charges are typically lower than table-rate tenant charges because of upstream prompt-cache discounts.
 4. **Stage 2 Q1 attribution slip (`N=1` caution)**: Both the historical direct run and this gateway-routed run (`review_status=passed`) produced the exact numeric breakdown while wording the decline as "整体下滑全部来自直营门店……经销渠道小幅下降". That reproduction **supports model/reviewer behavior as a plausible driver rather than gateway payload mutation**, though a single run (`N=1`) with LLM sampling variance cannot by itself exclude every other factor.
 
@@ -136,12 +134,14 @@ To avoid over-claiming from a single real-model evaluation run, four caveats mus
 
 ## 5. Three-Way Billing Summary & Full 16-Call Ledger Reconciliation
 
-| Group | Calls | Prompt / Completion | Cache Hits (Rate) | DataPilot Float Estimate | QuotaFlow `ceil` Settled | Ceil Delta |
+| Group | Calls | Prompt / Completion | Cache Hits (Rate) | Unrounded Table-Rate Estimate | QuotaFlow `ceil` Settled | Ceil Delta |
 |---|---:|---:|---:|---:|---:|---:|
 | Stage 1A (`corp_financials.csv`) | 6 | 25,196 / 3,133 | 16,256 (`64.52%`) | `$0.00518925` | `5,196 μUSD` | `+6.75 μUSD` |
 | Stage 1B (Standalone SSE) | 1 | 29 / 21 | 0 (`0.00%`) | `$0.00001380` | `15 μUSD` | `+1.20 μUSD` |
 | Stage 2 (`channel-sales.csv`) | 9 | 25,174 / 3,269 | 18,301 (`72.70%`) | `$0.00524715` | `5,254 μUSD` | `+6.85 μUSD` |
-| **Total** | **16** | **50,399 / 6,423** | **34,557 (`68.57%`)** | **`$0.01045020`** | **`10,465 μUSD`** | **`+14.80 μUSD`** |
+| **Total (15 Agent + 1 SSE)** | **16** | **50,399 / 6,423** | **34,557 (`68.57%`)** | **`$0.01045020`** | **`10,465 μUSD`** | **`+14.80 μUSD`** |
+
+*(Breakdown: 15 DataPilot Agent `Decimal` calls = `$0.00518925 + $0.00524715 = $0.01043640`; 1 standalone SSE call = `$0.00001380`; combined 16-call total = `$0.01045020`.)*
 
 **Wallet invariant check** (`GET /api/billing/wallets/21/reconcile`):
 - `totalTopupMicroUsd`: `150,000`
@@ -170,11 +170,9 @@ To avoid over-claiming from a single real-model evaluation run, four caveats mus
 
 *(All `cache_hit_tokens` values originate from `usage.prompt_cache_hit_tokens`, single-counted. Note `req-eec35547f6304b83` ran before Stage 1A chronologically, which explains its balance `149,985`.)*
 
-````carousel
-![QuotaFlow Usage Ledger filtered to DataPilot-Joint-Eval](assets/joint-eval/qf-ledger.png)
-<!-- slide -->
-![QuotaFlow Request Trace Drawer showing pre-reserve, settle, refund, and post-balance](assets/joint-eval/qf-trace-drawer.png)
-````
+| Usage Ledger (`DataPilot-Joint-Eval`) | Request Trace Drawer (`reserve → settle → refund`) |
+|---|---|
+| ![QuotaFlow Usage Ledger filtered to DataPilot-Joint-Eval](assets/joint-eval/qf-ledger.png) | ![QuotaFlow Request Trace Drawer showing pre-reserve, settle, refund, and post-balance](assets/joint-eval/qf-trace-drawer.png) |
 
 ---
 
