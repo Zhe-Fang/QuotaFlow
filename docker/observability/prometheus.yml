@@ -1,0 +1,35 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: quotaflow-gateway
+    metrics_path: /actuator/prometheus
+    authorization:
+      type: Bearer
+      credentials: qf_admin_local_2026
+    static_configs:
+      - targets: ['gateway:8080']
+        labels:
+          service: quotaflow-gateway
+
+  - job_name: quotaflow-tenant-service
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ['tenant-service:8081']
+        labels:
+          service: quotaflow-tenant-service
+
+  - job_name: quotaflow-billing-service
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ['billing-service:8082']
+        labels:
+          service: quotaflow-billing-service
+
+  - job_name: quotaflow-ledger-service
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ['ledger-service:8083']
+        labels:
+          service: quotaflow-ledger-service

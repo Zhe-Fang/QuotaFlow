@@ -6,6 +6,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
+      target: backend
       args:
         MODULE: quotaflow-tenant-service
     container_name: quotaflow-tenant-service
@@ -23,12 +24,19 @@ services:
       QF_NACOS_ADDR: nacos:8848
     ports:
       - "127.0.0.1:8081:8081"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 25s
     restart: unless-stopped
 
   billing-service:
     build:
       context: ..
       dockerfile: Dockerfile
+      target: backend
       args:
         MODULE: quotaflow-billing-service
     container_name: quotaflow-billing-service
@@ -49,12 +57,19 @@ services:
       QF_NACOS_ADDR: nacos:8848
     ports:
       - "127.0.0.1:8082:8082"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8082/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 25s
     restart: unless-stopped
 
   ledger-service:
     build:
       context: ..
       dockerfile: Dockerfile
+      target: backend
       args:
         MODULE: quotaflow-ledger-service
     container_name: quotaflow-ledger-service
@@ -75,14 +90,19 @@ services:
       QF_NACOS_ADDR: nacos:8848
     ports:
       - "127.0.0.1:8083:8083"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8083/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 25s
     restart: unless-stopped
 
   gateway:
     build:
       context: ..
       dockerfile: Dockerfile
-      args:
-        MODULE: quotaflow-gateway
+      target: gateway
     container_name: quotaflow-gateway
     depends_on:
       redis:
@@ -90,15 +110,21 @@ services:
       nacos:
         condition: service_healthy
       tenant-service:
-        condition: service_started
+        condition: service_healthy
       billing-service:
-        condition: service_started
+        condition: service_healthy
       ledger-service:
-        condition: service_started
+        condition: service_healthy
     environment:
       QF_REDIS_HOST: redis
       QF_NACOS_ADDR: nacos:8848
       QF_ADMIN_TOKEN: ${QF_ADMIN_TOKEN:-qf_admin_local_2026}
     ports:
       - "8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 25s
     restart: unless-stopped

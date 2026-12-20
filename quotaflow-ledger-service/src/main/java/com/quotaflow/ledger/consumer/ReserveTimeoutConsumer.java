@@ -60,7 +60,8 @@ public class ReserveTimeoutConsumer {
                 List<?> result = redisTemplate.execute(
                         rollbackScript,
                         List.of(balanceKey, reserveKey, activeKey),
-                        event.requestId()
+                        event.requestId(),
+                        "ROLLED_BACK_TIMEOUT"
                 );
                 int code = (result != null && !result.isEmpty() && result.get(0) != null)
                         ? ((Number) result.get(0)).intValue() : 0;

@@ -41,7 +41,7 @@ class ReserveTimeoutConsumerTest {
     @Test
     void recordsAlertWhenOrphanedReservationIsAutoRolledBack() throws Exception {
         ReserveTimeoutEvent event = new ReserveTimeoutEvent("req-orphan", 1L, 1L, "gpt-4o-mini", 800L, Instant.now());
-        when(redisTemplate.execute(any(RedisScript.class), anyList(), any())).thenReturn(List.of(1L, 10_000_000L));
+        when(redisTemplate.execute(any(RedisScript.class), anyList(), any(), any())).thenReturn(List.of(1L, 10_000_000L));
 
         consumer.onReserveTimeout(event, channel, 21L);
 
@@ -52,7 +52,7 @@ class ReserveTimeoutConsumerTest {
     @Test
     void skipsAlertWhenReservationWasAlreadySettled() throws Exception {
         ReserveTimeoutEvent event = new ReserveTimeoutEvent("req-settled", 1L, 1L, "gpt-4o-mini", 800L, Instant.now());
-        when(redisTemplate.execute(any(RedisScript.class), anyList(), any())).thenReturn(List.of(0L, 9_999_500L));
+        when(redisTemplate.execute(any(RedisScript.class), anyList(), any(), any())).thenReturn(List.of(0L, 9_999_500L));
 
         consumer.onReserveTimeout(event, channel, 22L);
 
@@ -63,7 +63,7 @@ class ReserveTimeoutConsumerTest {
     @Test
     void nacksToDlqWhenRedisBalanceKeyWasEvicted() throws Exception {
         ReserveTimeoutEvent event = new ReserveTimeoutEvent("req-evicted", 1L, 1L, "gpt-4o-mini", 800L, Instant.now());
-        when(redisTemplate.execute(any(RedisScript.class), anyList(), any())).thenReturn(List.of(-2L, 0L));
+        when(redisTemplate.execute(any(RedisScript.class), anyList(), any(), any())).thenReturn(List.of(-2L, 0L));
 
         consumer.onReserveTimeout(event, channel, 23L);
 

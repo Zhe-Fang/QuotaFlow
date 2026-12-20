@@ -1,0 +1,50 @@
+# Observability overlay: Prometheus + pre-provisioned Grafana dashboard.
+# Usage:
+#   docker compose -f docker/docker-compose.yml -f docker/docker-compose.full.yml -f docker/docker-compose.observability.yml up --build -d
+services:
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: quotaflow-prometheus
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - quotaflow_prometheus_data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      gateway:
+        condition: service_healthy
+      tenant-service:
+        condition: service_healthy
+      billing-service:
+        condition: service_healthy
+      ledger-service:
+        condition: service_healthy
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    container_name: quotaflow-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${QF_GRAFANA_PASSWORD:-quotaflow_grafana}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/json/quotaflow-overview.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/etc/grafana/provisioning/dashboards/json:ro
+      - quotaflow_grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  quotaflow_prometheus_data:
+  quotaflow_grafana_data:

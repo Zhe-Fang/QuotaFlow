@@ -20,11 +20,37 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Type-check and build React console
+      - name: Lint, test, type-check, and build React console
         working-directory: frontend
         run: |
           npm ci --no-audit --no-fund
+          npm run lint
+          npm test
           npm run build
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build backend microservice image target
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: backend
+          build-args: MODULE=quotaflow-billing-service
+          push: false
+
+      - name: Build gateway image target
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: gateway
+          push: false
 
   unit-and-integration-tests:
     runs-on: ubuntu-latest

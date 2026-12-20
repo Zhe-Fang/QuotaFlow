@@ -3,6 +3,7 @@
 -- KEYS[2] = qf:reserve:{requestId}
 -- KEYS[3] = (optional) qf:reserve:active:{tenantId}
 -- ARGV[1] = (optional) requestId
+-- ARGV[2] = (optional) targetStatus (default: 'ROLLED_BACK')
 -- Return: {statusCode, balance}
 --   1  = rolled back and refunded frozen quota
 --   0  = already settled or rolled back (idempotent no-op)
@@ -18,9 +19,10 @@ if status ~= 'RESERVED' then
     return {0, current}
 end
 
+local targetStatus = ARGV[2] or 'ROLLED_BACK'
 local reserved = tonumber(redis.call('HGET', KEYS[2], 'reserved') or '0')
 local newBalance = redis.call('INCRBY', KEYS[1], reserved)
-redis.call('HSET', KEYS[2], 'status', 'ROLLED_BACK')
+redis.call('HSET', KEYS[2], 'status', targetStatus)
 redis.call('EXPIRE', KEYS[2], 3600)
 if KEYS[3] and ARGV[1] then
     redis.call('SREM', KEYS[3], ARGV[1])

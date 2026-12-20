@@ -98,4 +98,67 @@ class ChatCompletionRequestAndContractTest {
         assertEquals("INVALID", invalid.status());
         assertEquals(0, invalid.tpmLimit());
     }
+
+    @Test
+    void resolvesEffectiveMaxTokensAndWithMaxTokensAndUnavailableSentinel() {
+        List<ChatCompletionRequest.Message> msgs = List.of(new ChatCompletionRequest.Message("user", "hello"));
+        List<Map<String, Object>> tools = List.of(Map.of("type", "function"));
+
+        ChatCompletionRequest preferMax = new ChatCompletionRequest(
+                "gpt-6.1-sol", msgs, 128, 0.2, false, "u1", tools, "auto", true,
+                Map.of("type", "text"), Map.of("type", "enabled"), 512
+        );
+        assertEquals(128, preferMax.effectiveMaxTokens());
+
+        ChatCompletionRequest fallbackCompletion = new ChatCompletionRequest(
+                "gpt-6.1-sol", msgs, null, 0.2, false, "u1", tools, "auto", true,
+                Map.of("type", "text"), Map.of("type", "enabled"), 512
+        );
+        assertEquals(512, fallbackCompletion.effectiveMaxTokens());
+
+        ChatCompletionRequest neither = new ChatCompletionRequest("gpt-6.1-sol", msgs, null, null, false, null);
+        assertEquals(null, neither.effectiveMaxTokens());
+
+        ChatCompletionRequest updated = fallbackCompletion.withMaxTokens(256);
+        assertEquals(256, updated.maxTokens());
+        assertEquals(512, updated.maxCompletionTokens());
+        assertEquals("gpt-6.1-sol", updated.model());
+        assertEquals(tools, updated.tools());
+
+        ApiKeyVerifyResult unavailable = ApiKeyVerifyResult.unavailable();
+        assertFalse(unavailable.valid());
+        assertEquals("SERVICE_UNAVAILABLE", unavailable.status());
+    }
+
+    @Test
+    void extractsMultimodalMessageTextAndAccountsForToolCallsAndReasoning() {
+        ChatCompletionRequest.Message nullMsg = new ChatCompletionRequest.Message("assistant", null, null, null, null, null);
+        assertEquals("", nullMsg.contentAsText());
+
+        ChatCompletionRequest.Message strMsg = new ChatCompletionRequest.Message("user", "plain text");
+        assertEquals("plain text", strMsg.contentAsText());
+
+        ChatCompletionRequest.Message multimodal = new ChatCompletionRequest.Message(
+                "user",
+                List.of(
+                        Map.of("type", "text", "text", "hello "),
+                        Map.of("type", "image_url", "url", "https://example.com/a.png"),
+                        "tail"
+                ),
+                List.of(Map.of("id", "call_1", "type", "function")),
+                null,
+                "alice",
+                "step-by-step reasoning"
+        );
+        String extracted = multimodal.contentAsText();
+        assertTrue(extracted.contains("hello "));
+        assertTrue(extracted.contains("image_url"));
+        assertTrue(extracted.contains("tail"));
+
+        ChatCompletionRequest.Message numericContent = new ChatCompletionRequest.Message("user", 42, null, null, null, null);
+        assertEquals("42", numericContent.contentAsText());
+
+        ChatCompletionRequest req = new ChatCompletionRequest("gpt-6.1-sol", List.of(multimodal), 128, 0.0, false, null);
+        assertTrue(req.estimatePromptTokens() > 20);
+    }
 }
