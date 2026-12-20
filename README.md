@@ -4,16 +4,14 @@
 
 **Multi-Tenant AI API Gateway & Real-Time Micro-USD Billing Microservices**
 
-Two-Phase Redis Lua Reserve/Settle · SSE Anti-Free-Ride Partial Billing · Java 21 Virtual Threads · Multi-Pod `SKIP LOCKED` Outbox · 3-State Half-Open Circuit Breaker · Caffeine L1 + Redis L2 Pub/Sub · RPM+TPM Dual Limiting
+Two-phase Redis Lua billing · SSE partial metering · Outbox & DLX recovery · Keyset ledger
 
 [![CI](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Zhe-Fang/QuotaFlow/actions/workflows/ci.yml)
-[![Java 21 + Spring Boot 3.5](https://img.shields.io/badge/Backend-Java%2021%20%2B%20Spring%20Boot%203.5%20%2B%20Spring%20Cloud%202025-6DB33F?logo=springboot&logoColor=white)](pom.xml)
-[![React 19 + TypeScript](https://img.shields.io/badge/Console-React%2019%20%2B%20TypeScript%20%2B%20Vite-61DAFB?logo=react&logoColor=black)](frontend/package.json)
-[![Tests](https://img.shields.io/badge/Tests-83%20Unit%20%2B%2018%20IT%20%2B%2010%20Frontend-2EA043)](.github/workflows/ci.yml)
-[![JaCoCo Line Coverage](https://img.shields.io/badge/JaCoCo%20Line-75.55%25%20(Gateway%2085.00%25%20%C2%B7%20Common%2083.72%25%20%C2%B7%20Ledger%2083.38%25)-2EA043)](docs/benchmarks/BENCHMARK.md)
-[![MySQL 8.4 200K Pagination](https://img.shields.io/badge/200K%20Deep%20Pagination-95.2ms%20%E2%86%92%200.05ms-2EA043)](docs/benchmarks/BENCHMARK.md)
-[![Docker Compose](https://img.shields.io/badge/Deploy-Docker%20Compose-2496ED?logo=docker&logoColor=white)](docker/docker-compose.full.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Java 21](https://img.shields.io/badge/Java-21-5382A1)](pom.xml)
+[![React 19](https://img.shields.io/badge/React-19-087EA4?logo=react&logoColor=white)](frontend/package.json)
+[![Docker Compose](https://img.shields.io/badge/Docker-Compose-1868DB?logo=docker&logoColor=white)](docker/docker-compose.full.yml)
+[![Tests](https://img.shields.io/badge/Tests-111%20passing-526780)](docs/benchmarks/BENCHMARK.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-326A5A)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -199,6 +197,17 @@ resp = client.chat.completions.create(
     max_tokens=256,
 )
 print(resp.choices[0].message.content)
+```
+
+### Works with DataPilot
+
+QuotaFlow serves directly as the multi-tenant LLM gateway and real-time billing layer for its companion agent project **[DataPilot](https://github.com/Zhe-Fang/DataPilot)** (a local-first data analysis agent with Tool Calling and Prompt Cache reporting). Point DataPilot's `.env` at your running QuotaFlow gateway:
+
+```env
+AGENT_LLM_ENABLED=true
+AGENT_LLM_BASE_URL=http://localhost:8080/v1
+AGENT_LLM_API_KEY=qf_live_datapilot_demo_key_2026
+AGENT_LLM_MODEL=deepseek-flash
 ```
 
 ---
