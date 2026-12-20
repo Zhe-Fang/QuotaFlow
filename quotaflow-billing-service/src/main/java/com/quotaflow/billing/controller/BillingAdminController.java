@@ -117,6 +117,6 @@ public class BillingAdminController {
     public record TopUpRequest(
             @Min(1) @Max(1_000_000_000_000L) long amountMicroUsd,
             @Size(max = 64) String topupRef,
-            @Size(max = 255) String remark
+            @Size(max = 128) String remark
     ) {}
 }

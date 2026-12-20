@@ -140,4 +140,25 @@ class WalletServiceTest {
         verify(topupRepository).save(any(WalletTopupEntity.class));
         verify(rLock).unlock();
     }
+
+    @Test
+    void coldHydrationSubtractsInFlightReservedHoldsToPreventDoubleCredit() throws Exception {
+        TenantWalletEntity wallet = new TenantWalletEntity();
+        wallet.setTenantId(1L);
+        wallet.setBalanceMicroUsd(10_000_000L);
+        wallet.setTotalTopupMicroUsd(10_000_000L);
+
+        when(quotaEngine.getBalanceOrNull(1L)).thenReturn(null, (Long) null);
+        when(redissonClient.getLock(QuotaFlowConstants.REDIS_LOCK_BALANCE_PREFIX + "1")).thenReturn(rLock);
+        when(rLock.tryLock(5, TimeUnit.SECONDS)).thenReturn(true);
+        when(rLock.isHeldByCurrentThread()).thenReturn(true);
+        when(walletRepository.findById(1L)).thenReturn(Optional.of(wallet));
+        when(quotaEngine.sumActiveReservedMicroUsd(1L)).thenReturn(1_000_000L);
+
+        long hydrated = walletService.ensureBalanceHydrated(1L);
+
+        assertEquals(9_000_000L, hydrated);
+        verify(quotaEngine).setBalanceIfAbsent(1L, 9_000_000L);
+        verify(rLock).unlock();
+    }
 }

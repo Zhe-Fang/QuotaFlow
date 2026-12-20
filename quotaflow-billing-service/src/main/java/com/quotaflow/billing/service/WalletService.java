@@ -66,9 +66,12 @@ public class WalletService {
             TenantWalletEntity wallet = transactionTemplate.execute(status ->
                     walletRepository.findById(tenantId).orElseGet(() -> createEmptyWallet(tenantId))
             );
-            long bal = wallet == null ? 0L : wallet.getBalanceMicroUsd();
-            quotaEngine.setBalanceIfAbsent(tenantId, bal);
-            return bal;
+            long mysqlBal = wallet == null ? 0L : wallet.getBalanceMicroUsd();
+            // Subtract active in-flight reservations so subsequent settle/rollback INCRBY never double-credits holds
+            long inFlightReserved = quotaEngine.sumActiveReservedMicroUsd(tenantId);
+            long hydratedBal = mysqlBal - inFlightReserved;
+            quotaEngine.setBalanceIfAbsent(tenantId, hydratedBal);
+            return hydratedBal;
         });
     }
 
@@ -224,6 +227,15 @@ public class WalletService {
             long mysqlAfter = mysqlBefore;
 
             if (autoRepair && (!balanced || mysqlBefore != expectedBalance || redisCurrent == null)) {
+                // Re-verify inside tenant Redisson lock right before mutating balance to close TOCTOU gap
+                long activeReserves = quotaEngine.countActiveReservations(tenantId);
+                if (activeReserves > 0) {
+                    throw new QuotaFlowException(
+                            ErrorCode.BAD_REQUEST,
+                            "Cannot auto-repair wallet for tenant " + tenantId + " while " + activeReserves
+                                    + " in-flight reservation(s) are active"
+                    );
+                }
                 transactionTemplate.executeWithoutResult(status -> {
                     TenantWalletEntity managed = walletRepository.findById(tenantId)
                             .orElseGet(() -> createEmptyWallet(tenantId));

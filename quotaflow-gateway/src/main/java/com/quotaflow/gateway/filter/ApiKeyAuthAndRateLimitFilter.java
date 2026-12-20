@@ -83,8 +83,8 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
 
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
-        String existingReqId = exchange.getRequest().getHeaders().getFirst(QuotaFlowConstants.HEADER_REQUEST_ID);
-        String requestId = sanitizeRequestId(existingReqId);
+        // Always generate a server-side unique requestId so external callers cannot collide or reuse ledger keys
+        String requestId = generateRequestId();
 
         // Ensure exactly ONE X-Request-Id header is written even if downstream services also set it
         exchange.getResponse().beforeCommit(() -> {
@@ -222,13 +222,7 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
         headers.remove(QuotaFlowConstants.HEADER_ALERT_THRESHOLD);
     }
 
-    private String sanitizeRequestId(String existingReqId) {
-        if (existingReqId != null) {
-            String trimmed = existingReqId.trim();
-            if (SAFE_REQUEST_ID_PATTERN.matcher(trimmed).matches()) {
-                return trimmed;
-            }
-        }
+    private String generateRequestId() {
         return "req-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
     }
 
@@ -239,6 +233,9 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
         String lower = path.toLowerCase();
         return lower.contains(";")
                 || lower.contains("..")
+                || lower.contains("//")
+                || lower.contains("/./")
+                || lower.endsWith("/.")
                 || lower.contains("\\")
                 || lower.contains("%2e")
                 || lower.contains("%2f")

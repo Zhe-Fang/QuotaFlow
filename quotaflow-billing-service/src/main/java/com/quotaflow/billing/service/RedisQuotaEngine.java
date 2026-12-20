@@ -108,6 +108,39 @@ public class RedisQuotaEngine {
     }
 
     /**
+     * Sums reserved microUSD across all genuinely active (status=RESERVED) reservations for a tenant.
+     * Used during cold balance hydration so re-populating Redis from MySQL never double-credits in-flight holds.
+     */
+    public long sumActiveReservedMicroUsd(Long tenantId) {
+        if (tenantId == null) {
+            return 0L;
+        }
+        try {
+            String activeKey = activeReserveKey(tenantId);
+            java.util.Set<String> members = redisTemplate.opsForSet().members(activeKey);
+            if (members == null || members.isEmpty()) {
+                return 0L;
+            }
+            long totalReserved = 0L;
+            for (String reqId : members) {
+                String rKey = reserveKey(reqId);
+                Object status = redisTemplate.opsForHash().get(rKey, "status");
+                if ("RESERVED".equals(status)) {
+                    Object amt = redisTemplate.opsForHash().get(rKey, "reserved");
+                    if (amt != null) {
+                        totalReserved = Math.addExact(totalReserved, Long.parseLong(amt.toString()));
+                    }
+                } else {
+                    redisTemplate.opsForSet().remove(activeKey, reqId);
+                }
+            }
+            return totalReserved;
+        } catch (Exception e) {
+            return 0L;
+        }
+    }
+
+    /**
      * Counts genuinely active (status=RESERVED) in-flight reservations for a tenant while pruning stale set entries.
      */
     public long countActiveReservations(Long tenantId) {

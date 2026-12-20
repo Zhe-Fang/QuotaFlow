@@ -175,6 +175,24 @@ class ApiKeyAuthAndRateLimitFilterTest {
         );
         StepVerifier.create(filter.filter(traversalExchange, chain)).verifyComplete();
         assertEquals(400, traversalExchange.getResponse().getStatusCode().value());
+
+        MockServerWebExchange doubleSlashExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.method(
+                        org.springframework.http.HttpMethod.POST,
+                        java.net.URI.create("http://localhost:8080/v1//chat/completions")
+                ).build()
+        );
+        StepVerifier.create(filter.filter(doubleSlashExchange, chain)).verifyComplete();
+        assertEquals(400, doubleSlashExchange.getResponse().getStatusCode().value());
+
+        MockServerWebExchange dotSegmentExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.method(
+                        org.springframework.http.HttpMethod.POST,
+                        java.net.URI.create("http://localhost:8080/v1/./chat/completions")
+                ).build()
+        );
+        StepVerifier.create(filter.filter(dotSegmentExchange, chain)).verifyComplete();
+        assertEquals(400, dotSegmentExchange.getResponse().getStatusCode().value());
         verify(chain, never()).filter(any());
     }
 

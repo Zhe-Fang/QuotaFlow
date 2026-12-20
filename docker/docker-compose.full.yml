@@ -22,7 +22,7 @@ services:
       QF_REDIS_HOST: redis
       QF_NACOS_ADDR: nacos:8848
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     restart: unless-stopped
 
   billing-service:
@@ -48,7 +48,7 @@ services:
       QF_RABBITMQ_HOST: rabbitmq
       QF_NACOS_ADDR: nacos:8848
     ports:
-      - "8082:8082"
+      - "127.0.0.1:8082:8082"
     restart: unless-stopped
 
   ledger-service:
@@ -74,7 +74,7 @@ services:
       QF_RABBITMQ_HOST: rabbitmq
       QF_NACOS_ADDR: nacos:8848
     ports:
-      - "8083:8083"
+      - "127.0.0.1:8083:8083"
     restart: unless-stopped
 
   gateway:

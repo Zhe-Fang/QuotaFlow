@@ -362,11 +362,33 @@ public class TenantManagementService {
             throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Channel baseUrl must use http://, https://, or mock://");
         }
         String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
-        if (host.isEmpty()
-                || host.startsWith("169.254.")
-                || "metadata.google.internal".equals(host)
-                || host.startsWith("quotaflow-")) {
+        String cleanHost = host.startsWith("[") && host.endsWith("]")
+                ? host.substring(1, host.length() - 1)
+                : host;
+        if (cleanHost.isEmpty()
+                || cleanHost.startsWith("169.254.")
+                || cleanHost.contains("169.254.")
+                || "100.100.100.200".equals(cleanHost)
+                || "0.0.0.0".equals(cleanHost)
+                || "::".equals(cleanHost)
+                || "metadata.google.internal".equals(cleanHost)
+                || cleanHost.startsWith("quotaflow-")
+                || java.util.Set.of(
+                        "tenant-service", "billing-service", "ledger-service",
+                        "gateway", "nacos", "mysql", "redis", "rabbitmq"
+                ).contains(cleanHost)) {
             throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Blocked restricted or internal host in channel baseUrl: " + host);
+        }
+        try {
+            for (java.net.InetAddress addr : java.net.InetAddress.getAllByName(cleanHost)) {
+                if (addr.isLinkLocalAddress() || addr.isAnyLocalAddress() || addr.isSiteLocalAddress()) {
+                    throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Blocked private/link-local address in channel baseUrl: " + host);
+                }
+            }
+        } catch (QuotaFlowException qfe) {
+            throw qfe;
+        } catch (Exception ignored) {
+            // Allow unresolvable hosts in offline unit tests (runtime HTTP call will fail safely)
         }
         return trimmed;
     }

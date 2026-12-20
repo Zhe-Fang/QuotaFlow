@@ -148,7 +148,7 @@ public class TenantAdminController {
     ) {}
 
     public record UpsertModelRequest(
-            @NotBlank @Size(max = 128) String modelName,
+            @NotBlank @Size(max = 64) String modelName,
             @Min(0) @Max(1_000_000_000L) long inputPricePer1kMicroUsd,
             @Min(0) @Max(1_000_000_000L) long outputPricePer1kMicroUsd,
             @Min(1) @Max(1_000_000) int defaultMaxTokens
