@@ -3,14 +3,19 @@ import { createRoot } from 'react-dom/client';
 import './styles/tokens.css';
 import './styles/app.css';
 import { App } from './App';
-import { installDemoFetchInterceptor, isDemoMode } from './api/demoMock';
+import { isDemoMode } from './api/env';
 
-if (isDemoMode()) {
-  installDemoFetchInterceptor();
+async function bootstrap() {
+  if (isDemoMode()) {
+    const { installDemoFetchInterceptor } = await import('./api/demoMock');
+    installDemoFetchInterceptor();
+  }
+
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+bootstrap();

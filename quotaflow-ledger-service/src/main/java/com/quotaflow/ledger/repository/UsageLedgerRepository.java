@@ -10,8 +10,6 @@ import java.util.List;
 
 public interface UsageLedgerRepository extends JpaRepository<UsageLedgerEntity, Long> {
 
-    List<UsageLedgerEntity> findTop50ByOrderByOccurredAtDesc();
-
     List<UsageLedgerEntity> findTop50ByTenantIdOrderByOccurredAtDesc(Long tenantId);
 
     /**

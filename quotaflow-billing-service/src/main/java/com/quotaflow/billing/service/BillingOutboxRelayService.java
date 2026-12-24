@@ -20,7 +20,7 @@ import java.util.List;
  * Multi-instance safe Transactional Outbox relay for UsageSettledEvent.
  * Uses a 2-phase Claim-then-Publish architecture:
  * 1) Short DB transaction executes MySQL 8+ SELECT ... FOR UPDATE SKIP LOCKED to claim due PENDING rows
- *    (or expired PROCESSING leases from crashed pods) and stamps a 30s lease without blocking sibling pods.
+ *    (or expired PROCESSING leases from crashed pods) and stamps a processing lease (default 120s) without blocking sibling pods.
  * 2) Releases DB locks before publishing to RabbitMQ over the network, avoiding DB connection-pool starvation.
  */
 @Service
@@ -36,6 +36,9 @@ public class BillingOutboxRelayService {
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
     private final long processingLeaseSeconds;
+    private volatile CachedStats cachedStats;
+
+    private record CachedStats(OutboxStats stats, long expiresAtMillis) {}
 
     public BillingOutboxRelayService(
             BillingOutboxRepository outboxRepository,
@@ -130,6 +133,39 @@ public class BillingOutboxRelayService {
     }
 
     public OutboxStats getStats() {
+        long nowMs = System.currentTimeMillis();
+        CachedStats snapshot = cachedStats;
+        if (snapshot != null && nowMs < snapshot.expiresAtMillis()) {
+            return snapshot.stats();
+        }
+        OutboxStats fresh = loadStats();
+        cachedStats = new CachedStats(fresh, nowMs + 5_000L);
+        return fresh;
+    }
+
+    private OutboxStats loadStats() {
+        List<Object[]> grouped = outboxRepository.countGroupedByStatus();
+        if (grouped != null && !grouped.isEmpty()) {
+            long pending = 0L;
+            long processing = 0L;
+            long sent = 0L;
+            long failed = 0L;
+            for (Object[] row : grouped) {
+                if (row == null || row.length < 2 || row[0] == null || row[1] == null) {
+                    continue;
+                }
+                long cnt = ((Number) row[1]).longValue();
+                switch (row[0].toString()) {
+                    case "PENDING" -> pending = cnt;
+                    case "PROCESSING" -> processing = cnt;
+                    case "SENT" -> sent = cnt;
+                    case "FAILED" -> failed = cnt;
+                    default -> {
+                    }
+                }
+            }
+            return new OutboxStats(pending, processing, sent, failed);
+        }
         return new OutboxStats(
                 outboxRepository.countByStatus("PENDING"),
                 outboxRepository.countByStatus("PROCESSING"),

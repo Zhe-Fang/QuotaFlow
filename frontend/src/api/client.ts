@@ -179,6 +179,20 @@ export class UnauthorizedError extends Error {
   }
 }
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function registerUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+export function buildTenantNameMap(tenants: TenantEntity[]): Map<number, string> {
+  const map = new Map<number, string>();
+  for (const t of tenants) {
+    map.set(Number(t.id), t.name);
+  }
+  return map;
+}
+
 export async function apiJson<T>(url: string, init: RequestInit = {}): Promise<ApiResponse<T>> {
   const headers = new Headers(init.headers);
   if (url.startsWith('/api/')) {
@@ -189,6 +203,7 @@ export async function apiJson<T>(url: string, init: RequestInit = {}): Promise<A
   }
   const res = await fetch(url, { ...init, headers });
   if (res.status === 401 && url.startsWith('/api/')) {
+    unauthorizedHandler?.();
     throw new UnauthorizedError();
   }
   const payload = (await res.json().catch(() => ({}))) as Partial<ApiResponse<T>>;

@@ -13,8 +13,6 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.context.request.RequestContextHolder;
-import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.io.IOException;
 
@@ -36,6 +34,7 @@ public class ChatCompletionController {
             @RequestHeader(value = QuotaFlowConstants.HEADER_TENANT_ID, required = false) Long tenantId,
             @RequestHeader(value = QuotaFlowConstants.HEADER_API_KEY_ID, required = false) Long apiKeyId,
             @RequestHeader(value = QuotaFlowConstants.HEADER_TPM_LIMIT, required = false, defaultValue = "60000") int tpmLimit,
+            @RequestHeader(value = QuotaFlowConstants.HEADER_ESTIMATED_PROMPT_TOKENS, required = false, defaultValue = "0") int gatewayEstimatedPromptTokens,
             @RequestHeader(value = QuotaFlowConstants.HEADER_ALERT_THRESHOLD, required = false, defaultValue = "1000000") long alertThresholdMicroUsd,
             @RequestHeader(value = QuotaFlowConstants.HEADER_REQUEST_ID, required = false) String requestId,
             @RequestHeader(value = QuotaFlowConstants.HEADER_IDEMPOTENCY_KEY, required = false) String idempotencyKey,
@@ -46,12 +45,11 @@ public class ChatCompletionController {
             throw new QuotaFlowException(ErrorCode.UNAUTHORIZED,
                     "Missing tenant identity headers; route requests through QuotaFlow Gateway");
         }
-
-        int gatewayEstimatedPromptTokens = resolveGatewayEstimatedPromptTokens();
+        int safeEstimatedPromptTokens = Math.max(0, gatewayEstimatedPromptTokens);
 
         if (Boolean.TRUE.equals(request.stream())) {
             ChatCompletionProxyService.PreparedReservation prep = proxyService.prepareReservation(
-                    tenantId, apiKeyId, tpmLimit, gatewayEstimatedPromptTokens, alertThresholdMicroUsd, requestId, idempotencyKey, request
+                    tenantId, apiKeyId, tpmLimit, safeEstimatedPromptTokens, alertThresholdMicroUsd, requestId, idempotencyKey, request
             );
             httpResponse.setStatus(HttpServletResponse.SC_OK);
             httpResponse.setContentType("text/event-stream;charset=UTF-8");
@@ -70,7 +68,7 @@ public class ChatCompletionController {
                 tenantId,
                 apiKeyId,
                 tpmLimit,
-                gatewayEstimatedPromptTokens,
+                safeEstimatedPromptTokens,
                 alertThresholdMicroUsd,
                 requestId,
                 idempotencyKey,
@@ -83,18 +81,5 @@ public class ChatCompletionController {
                 .header(QuotaFlowConstants.HEADER_COST_MICRO_USD, String.valueOf(result.actualCostMicroUsd()))
                 .header(QuotaFlowConstants.HEADER_BALANCE_MICRO_USD, String.valueOf(result.balanceAfterMicroUsd()))
                 .body(result.response());
-    }
-
-    private int resolveGatewayEstimatedPromptTokens() {
-        try {
-            if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes attrs) {
-                String val = attrs.getRequest().getHeader(QuotaFlowConstants.HEADER_ESTIMATED_PROMPT_TOKENS);
-                if (val != null && !val.isBlank()) {
-                    return Math.max(0, Integer.parseInt(val.trim()));
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return 0;
     }
 }

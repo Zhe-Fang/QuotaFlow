@@ -256,7 +256,13 @@
   padding: 4px 8px;
   border-radius: var(--radius-sm);
   cursor: pointer;
+  white-space: nowrap;
   transition: background 0.12s ease, color 0.12s ease;
+}
+
+.text-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .text-action:hover {
@@ -519,20 +525,6 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-
-.text-action {
-  border: none;
-  background: transparent;
-  color: var(--text-primary);
-  font-family: inherit;
-  font-size: 13px;
-  font-weight: 500;
-  padding: 4px 6px;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 0.12s ease, color 0.12s ease;
 }
 
 .table-footer {

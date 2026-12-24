@@ -141,14 +141,12 @@ class ApiKeyAuthAndRateLimitFilterTest {
         MockServerWebExchange exchange = MockServerWebExchange.from(
                 MockServerHttpRequest.post("/v1/chat/completions")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer qf_live_tpm")
-                        .header(QuotaFlowConstants.HEADER_ESTIMATED_TOKENS, "5000")
+                        .header(QuotaFlowConstants.HEADER_ESTIMATED_PROMPT_TOKENS, "5000")
                         .build()
         );
         when(keyVerifier.verify("qf_live_tpm")).thenReturn(Mono.just(
                 new ApiKeyVerifyResult(true, 3L, 1L, "Team-A", "qf_live_...tpm", 60, 2000, 1_000_000L, "ACTIVE")
         ));
-        when(rateLimiter.check(eq(3L), eq(60), anyString()))
-                .thenReturn(Mono.just(new ReactiveRpmRateLimiter.RateLimitDecision(true, 59)));
         when(tpmLimiter.estimatePromptTokens(any())).thenReturn(5000);
         when(tpmLimiter.check(3L, 2000, 5000))
                 .thenReturn(Mono.just(new ReactiveTpmRateLimiter.TpmDecision(false, 1200, 5000)));
@@ -159,6 +157,8 @@ class ApiKeyAuthAndRateLimitFilterTest {
         assertEquals("2000", exchange.getResponse().getHeaders().getFirst("X-RateLimit-Limit-Tokens"));
         assertEquals("1200", exchange.getResponse().getHeaders().getFirst("X-RateLimit-Remaining-Tokens"));
         assertEquals("10", exchange.getResponse().getHeaders().getFirst("Retry-After"));
+        // TPM rejection must NOT consume an RPM sliding-window slot
+        verify(rateLimiter, never()).check(any(), org.mockito.ArgumentMatchers.anyInt(), anyString());
         verify(chain, never()).filter(any());
     }
 

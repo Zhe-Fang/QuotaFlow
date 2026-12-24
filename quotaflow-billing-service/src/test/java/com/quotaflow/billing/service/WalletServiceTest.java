@@ -16,6 +16,7 @@ import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -160,5 +161,48 @@ class WalletServiceTest {
         assertEquals(9_000_000L, hydrated);
         verify(quotaEngine).setBalanceIfAbsent(1L, 9_000_000L);
         verify(rLock).unlock();
+    }
+
+    @Test
+    void syncAllDriftedWalletsSyncsIdleTenantAndSkipsActiveReservations() throws Exception {
+        TenantWalletEntity idleWallet = new TenantWalletEntity();
+        idleWallet.setTenantId(1L);
+        idleWallet.setBalanceMicroUsd(850_000L);
+        idleWallet.setTotalTopupMicroUsd(1_000_000L);
+
+        TenantWalletEntity activeWallet = new TenantWalletEntity();
+        activeWallet.setTenantId(2L);
+        activeWallet.setBalanceMicroUsd(500_000L);
+        activeWallet.setTotalTopupMicroUsd(1_000_000L);
+
+        when(walletRepository.findAll()).thenReturn(List.of(idleWallet, activeWallet));
+        when(quotaEngine.getBalancesBatch(List.of(1L, 2L))).thenReturn(List.of(810_000L, 420_000L));
+
+        RLock lock1 = mock(RLock.class);
+        RLock lock2 = mock(RLock.class);
+        when(redissonClient.getLock(QuotaFlowConstants.REDIS_LOCK_BALANCE_PREFIX + "1")).thenReturn(lock1);
+        when(lock1.tryLock(5, TimeUnit.SECONDS)).thenReturn(true);
+        when(lock1.isHeldByCurrentThread()).thenReturn(true);
+        when(redissonClient.getLock(QuotaFlowConstants.REDIS_LOCK_BALANCE_PREFIX + "2")).thenReturn(lock2);
+        when(lock2.tryLock(5, TimeUnit.SECONDS)).thenReturn(true);
+        when(lock2.isHeldByCurrentThread()).thenReturn(true);
+
+        when(walletRepository.findById(1L)).thenReturn(Optional.of(idleWallet));
+        when(quotaEngine.getBalanceOrNull(1L)).thenReturn(810_000L);
+        when(quotaEngine.countActiveReservations(1L)).thenReturn(0L);
+
+        when(walletRepository.findById(2L)).thenReturn(Optional.of(activeWallet));
+        when(quotaEngine.getBalanceOrNull(2L)).thenReturn(420_000L);
+        when(quotaEngine.countActiveReservations(2L)).thenReturn(1L);
+
+        int synced = walletService.syncAllDriftedWallets();
+
+        assertEquals(1, synced);
+        assertEquals(810_000L, idleWallet.getBalanceMicroUsd());
+        assertEquals(500_000L, activeWallet.getBalanceMicroUsd());
+        verify(walletRepository).save(idleWallet);
+        verify(walletRepository, never()).save(activeWallet);
+        verify(lock1).unlock();
+        verify(lock2).unlock();
     }
 }

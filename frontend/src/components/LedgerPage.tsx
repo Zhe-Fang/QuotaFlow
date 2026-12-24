@@ -95,7 +95,18 @@ export function LedgerPage({
                 filtered.map((u) => {
                   const isBackup = String(u.channelName).toLowerCase().includes('backup');
                   return (
-                    <tr key={u.id} className="clickable" onClick={() => onInspect(u)}>
+                    <tr
+                      key={u.id}
+                      className="clickable"
+                      tabIndex={0}
+                      onClick={() => onInspect(u)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onInspect(u);
+                        }
+                      }}
+                    >
                       <td className="mono" style={{ fontWeight: 500 }}>
                         {u.requestId.slice(0, 18)}
                       </td>

@@ -17,6 +17,7 @@ import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
 
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
@@ -40,6 +41,7 @@ public class GatewayApiKeyVerifier {
     private final ObjectMapper objectMapper;
     private final MeterRegistry meterRegistry;
     private final Cache<String, ApiKeyVerifyResult> l1Cache;
+    private final ConcurrentHashMap<String, Mono<ApiKeyVerifyResult>> inFlightL3 = new ConcurrentHashMap<>();
 
     public GatewayApiKeyVerifier(
             ReactiveStringRedisTemplate redisTemplate,
@@ -117,10 +119,14 @@ public class GatewayApiKeyVerifier {
                         recordTierMetric("l2");
                         return Mono.just(parsed);
                     } catch (Exception e) {
-                        return Mono.empty();
+                        log.warn("Corrupted Gateway L2 API key cache for hash {}, evicting: {}",
+                                keyHash.length() > 12 ? keyHash.substring(0, 12) + "..." : keyHash, e.getMessage());
+                        return redisTemplate.delete(cacheKey)
+                                .onErrorResume(delErr -> Mono.just(0L))
+                                .then(Mono.empty());
                     }
                 })
-                .switchIfEmpty(Mono.defer(() -> callTenantService(trimmed, keyHash)));
+                .switchIfEmpty(Mono.defer(() -> callTenantServiceCoalesced(trimmed, keyHash)));
     }
 
     /**
@@ -143,6 +149,14 @@ public class GatewayApiKeyVerifier {
 
     public boolean isInL1Cache(String keyHash) {
         return l1Cache.getIfPresent(keyHash) != null;
+    }
+
+    private Mono<ApiKeyVerifyResult> callTenantServiceCoalesced(String rawApiKey, String keyHash) {
+        return inFlightL3.computeIfAbsent(keyHash, k ->
+                callTenantService(rawApiKey, k)
+                        .doFinally(signal -> inFlightL3.remove(k))
+                        .cache()
+        );
     }
 
     private Mono<ApiKeyVerifyResult> callTenantService(String rawApiKey, String keyHash) {

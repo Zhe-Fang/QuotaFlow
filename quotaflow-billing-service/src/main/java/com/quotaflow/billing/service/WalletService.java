@@ -107,13 +107,12 @@ public class WalletService {
                         .orElseGet(() -> createEmptyWallet(tenantId));
 
                 long baseline = wallet.getBalanceMicroUsd();
-                Long redisCurrent = quotaEngine.getBalanceOrNull(tenantId);
-                long effectiveBase = redisCurrent != null ? redisCurrent : baseline;
-
                 long updatedBalance;
                 long updatedTotalTopup;
                 try {
-                    updatedBalance = Math.addExact(effectiveBase, amountMicroUsd);
+                    // Always increment authoritative MySQL baseline rather than overwriting with volatile Redis balance
+                    // (which may have in-flight reservation holds temporarily subtracted).
+                    updatedBalance = Math.addExact(baseline, amountMicroUsd);
                     updatedTotalTopup = Math.addExact(wallet.getTotalTopupMicroUsd(), amountMicroUsd);
                 } catch (ArithmeticException overflow) {
                     throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Top-up amount exceeds maximum supported wallet balance");
@@ -140,14 +139,22 @@ public class WalletService {
 
             // MySQL transaction is now committed; safely hydrate/increment Redis while still holding the lock
             try {
-                if (quotaEngine.getBalanceOrNull(tenantId) == null) {
-                    quotaEngine.setBalanceIfAbsent(tenantId, txResult.previousMysqlBalance());
+                Long existingRedis = quotaEngine.getBalanceOrNull(tenantId);
+                long resolvedBalance;
+                if (existingRedis == null) {
+                    long activeHold = quotaEngine.sumActiveReservedMicroUsd(tenantId);
+                    long mysqlAfterTopup = Math.addExact(txResult.previousMysqlBalance(), amountMicroUsd);
+                    long hydrated = Math.subtractExact(mysqlAfterTopup, activeHold);
+                    quotaEngine.setBalanceIfAbsent(tenantId, hydrated);
+                    resolvedBalance = hydrated;
+                } else {
+                    Long newRedisBalance = quotaEngine.incrementBalance(tenantId, amountMicroUsd);
+                    resolvedBalance = newRedisBalance == null
+                            ? Math.addExact(existingRedis, amountMicroUsd)
+                            : newRedisBalance;
                 }
-                Long newRedisBalance = quotaEngine.incrementBalance(tenantId, amountMicroUsd);
-                long resolvedBalance = newRedisBalance == null
-                        ? Math.addExact(txResult.previousMysqlBalance(), amountMicroUsd)
-                        : newRedisBalance;
-                return new WalletSnapshot(tenantId, resolvedBalance, resolvedBalance, txResult.totalTopupMicroUsd(), true);
+                long mysqlAfterTopup = Math.addExact(txResult.previousMysqlBalance(), amountMicroUsd);
+                return new WalletSnapshot(tenantId, resolvedBalance, mysqlAfterTopup, txResult.totalTopupMicroUsd(), resolvedBalance == mysqlAfterTopup);
             } catch (Exception redisEx) {
                 log.error("MySQL top-up committed for tenantId={} (ref={}), but Redis balance update failed: {}. "
                         + "Run reconcile(autoRepair=true) once Redis recovers.", tenantId, resolvedRef, redisEx.getMessage());
@@ -159,39 +166,53 @@ public class WalletService {
 
     /**
      * Synchronizes hot Redis balance back into MySQL tenant_wallets under Redisson lock.
+     * Refuses to overwrite MySQL while active reservations exist so frozen holds are never checkpointed.
      */
     public WalletSnapshot syncBalanceToMysql(Long tenantId) {
         return executeWithTenantLock(tenantId, () -> transactionTemplate.execute(status -> {
             TenantWalletEntity wallet = walletRepository.findById(tenantId)
                     .orElseGet(() -> createEmptyWallet(tenantId));
             Long redisBalance = quotaEngine.getBalanceOrNull(tenantId);
+            if (quotaEngine.countActiveReservations(tenantId) > 0) {
+                long live = redisBalance == null ? wallet.getBalanceMicroUsd() : redisBalance;
+                log.debug("Skipping wallet sync for tenantId={} while active reservations exist", tenantId);
+                return new WalletSnapshot(tenantId, live, wallet.getBalanceMicroUsd(),
+                        wallet.getTotalTopupMicroUsd(), false);
+            }
             if (redisBalance == null) {
                 quotaEngine.setBalanceIfAbsent(tenantId, wallet.getBalanceMicroUsd());
                 redisBalance = wallet.getBalanceMicroUsd();
             }
-            boolean alreadyAligned = redisBalance == wallet.getBalanceMicroUsd();
-            wallet.setBalanceMicroUsd(redisBalance);
-            wallet.setUpdatedAt(Instant.now());
-            walletRepository.save(wallet);
+            if (redisBalance != wallet.getBalanceMicroUsd()) {
+                wallet.setBalanceMicroUsd(redisBalance);
+                wallet.setUpdatedAt(Instant.now());
+                walletRepository.save(wallet);
+            }
             return new WalletSnapshot(tenantId, redisBalance, wallet.getBalanceMicroUsd(),
-                    wallet.getTotalTopupMicroUsd(), alreadyAligned);
+                    wallet.getTotalTopupMicroUsd(), true);
         }));
     }
 
     /**
      * Flushes all wallets whose hot Redis balance has drifted from their MySQL checkpoint.
-     * Skips already-aligned wallets and tenants with active in-flight reservations to avoid checkpointing frozen holds.
+     * Uses batched Redis MGET to avoid N+1 RTTs and delegates active-reservation checks inside the per-tenant lock.
      */
     public int syncAllDriftedWallets() {
+        List<TenantWalletEntity> allWallets = walletRepository.findAll();
+        if (allWallets.isEmpty()) {
+            return 0;
+        }
+        List<Long> ids = allWallets.stream().map(TenantWalletEntity::getTenantId).toList();
+        List<Long> redisVals = quotaEngine.getBalancesBatch(ids);
         int synced = 0;
-        for (TenantWalletEntity w : walletRepository.findAll()) {
-            if (quotaEngine.countActiveReservations(w.getTenantId()) > 0) {
-                continue;
-            }
-            Long redisVal = quotaEngine.getBalanceOrNull(w.getTenantId());
+        for (int i = 0; i < allWallets.size(); i++) {
+            TenantWalletEntity w = allWallets.get(i);
+            Long redisVal = i < redisVals.size() ? redisVals.get(i) : null;
             if (redisVal != null && redisVal != w.getBalanceMicroUsd()) {
-                syncBalanceToMysql(w.getTenantId());
-                synced++;
+                WalletSnapshot snap = syncBalanceToMysql(w.getTenantId());
+                if (snap.aligned()) {
+                    synced++;
+                }
             }
         }
         return synced;
@@ -269,14 +290,21 @@ public class WalletService {
     }
 
     public List<WalletSnapshot> listAllWallets() {
-        return walletRepository.findAll().stream()
-                .map(w -> {
-                    Long redisVal = quotaEngine.getBalanceOrNull(w.getTenantId());
-                    long live = redisVal == null ? w.getBalanceMicroUsd() : redisVal;
-                    return new WalletSnapshot(w.getTenantId(), live, w.getBalanceMicroUsd(),
-                            w.getTotalTopupMicroUsd(), redisVal == null || redisVal == w.getBalanceMicroUsd());
-                })
-                .toList();
+        List<TenantWalletEntity> allWallets = walletRepository.findAll();
+        if (allWallets.isEmpty()) {
+            return List.of();
+        }
+        List<Long> ids = allWallets.stream().map(TenantWalletEntity::getTenantId).toList();
+        List<Long> redisVals = quotaEngine.getBalancesBatch(ids);
+        java.util.ArrayList<WalletSnapshot> snapshots = new java.util.ArrayList<>(allWallets.size());
+        for (int i = 0; i < allWallets.size(); i++) {
+            TenantWalletEntity w = allWallets.get(i);
+            Long redisVal = i < redisVals.size() ? redisVals.get(i) : null;
+            long live = redisVal == null ? w.getBalanceMicroUsd() : redisVal;
+            snapshots.add(new WalletSnapshot(w.getTenantId(), live, w.getBalanceMicroUsd(),
+                    w.getTotalTopupMicroUsd(), redisVal == null || redisVal == w.getBalanceMicroUsd()));
+        }
+        return snapshots;
     }
 
     public WalletSnapshot getWalletSnapshot(Long tenantId) {

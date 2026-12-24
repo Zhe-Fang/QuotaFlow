@@ -1,7 +1,6 @@
 package com.quotaflow.gateway.filter;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.quotaflow.common.api.ApiResponse;
 import com.quotaflow.common.api.ErrorCode;
 import com.quotaflow.common.constant.QuotaFlowConstants;
 import com.quotaflow.common.dto.ApiKeyVerifyResult;
@@ -14,21 +13,14 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.core.Ordered;
-import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
-import org.springframework.http.HttpStatusCode;
-import org.springframework.http.MediaType;
 import org.springframework.http.server.reactive.ServerHttpRequest;
-import org.springframework.http.server.reactive.ServerHttpResponse;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.UUID;
-import java.util.regex.Pattern;
 
 /**
  * Edge security & dual-dimension traffic filter:
@@ -40,8 +32,6 @@ import java.util.regex.Pattern;
  */
 @Component
 public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
-
-    private static final Pattern SAFE_REQUEST_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
 
     private final GatewayApiKeyVerifier keyVerifier;
     private final ReactiveRpmRateLimiter rpmRateLimiter;
@@ -84,7 +74,7 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
         // Always generate a server-side unique requestId so external callers cannot collide or reuse ledger keys
-        String requestId = generateRequestId();
+        String requestId = GatewaySecuritySupport.generateRequestId();
 
         // Ensure exactly ONE X-Request-Id header is written even if downstream services also set it
         exchange.getResponse().beforeCommit(() -> {
@@ -94,14 +84,16 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
 
         String rawPath = exchange.getRequest().getURI().getRawPath();
         String path = exchange.getRequest().getURI().getPath();
-        if (hasUnsafePathSyntax(rawPath) || hasUnsafePathSyntax(path)) {
-            return writeError(exchange, ErrorCode.BAD_REQUEST, "Malformed or unsafe request path", requestId);
+        if (GatewaySecuritySupport.hasUnsafePathSyntax(rawPath) || GatewaySecuritySupport.hasUnsafePathSyntax(path)) {
+            return GatewaySecuritySupport.writeError(
+                    exchange, objectMapper, ErrorCode.BAD_REQUEST, "Malformed or unsafe request path", requestId);
         }
 
         if (path.startsWith("/api/")) {
             String supplied = exchange.getRequest().getHeaders().getFirst(QuotaFlowConstants.HEADER_ADMIN_TOKEN);
-            if (!isValidAdminToken(supplied)) {
-                return writeError(exchange, ErrorCode.UNAUTHORIZED, "Invalid or missing X-Admin-Token header", requestId);
+            if (!GatewaySecuritySupport.isValidAdminToken(adminToken, supplied)) {
+                return GatewaySecuritySupport.writeError(
+                        exchange, objectMapper, ErrorCode.UNAUTHORIZED, "Invalid or missing X-Admin-Token header", requestId);
             }
             ServerHttpRequest mutated = exchange.getRequest().mutate()
                     .headers(headers -> {
@@ -122,9 +114,11 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
             return chain.filter(exchange.mutate().request(mutated).build());
         }
 
-        String rawKey = extractBearerToken(exchange.getRequest().getHeaders().getFirst(HttpHeaders.AUTHORIZATION));
+        String rawKey = GatewaySecuritySupport.extractBearerToken(
+                exchange.getRequest().getHeaders().getFirst(HttpHeaders.AUTHORIZATION));
         if (rawKey == null) {
-            return writeError(exchange, ErrorCode.UNAUTHORIZED, "Missing Authorization: Bearer <qf_key> header", requestId);
+            return GatewaySecuritySupport.writeError(
+                    exchange, objectMapper, ErrorCode.UNAUTHORIZED, "Missing Authorization: Bearer <qf_key> header", requestId);
         }
 
         return keyVerifier.verify(rawKey)
@@ -138,55 +132,60 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
                         } else {
                             code = ErrorCode.API_KEY_INVALID;
                         }
-                        return writeError(exchange, code, code.defaultMessage(), requestId);
+                        return GatewaySecuritySupport.writeError(exchange, objectMapper, code, code.defaultMessage(), requestId);
                     }
 
-                    // Use a server-generated unique member so clients cannot bypass RPM by repeating X-Request-Id
-                    String rpmMember = UUID.randomUUID().toString();
-                    return rpmRateLimiter.check(keyInfo.keyId(), keyInfo.rpmLimit(), rpmMember)
-                            .flatMap(rpmDecision -> {
-                                exchange.getResponse().getHeaders().set("X-RateLimit-Limit", String.valueOf(keyInfo.rpmLimit()));
-                                exchange.getResponse().getHeaders().set("X-RateLimit-Remaining", String.valueOf(rpmDecision.remaining()));
+                    boolean enforceTpm = tpmRateLimiter != null
+                            && keyInfo.tpmLimit() > 0
+                            && HttpMethod.POST.equals(exchange.getRequest().getMethod())
+                            && path.startsWith("/v1/chat/completions");
 
-                                if (!rpmDecision.allowed()) {
-                                    recordRateLimitRejected("rpm");
-                                    exchange.getResponse().getHeaders().set("Retry-After", "60");
-                                    return writeError(
-                                            exchange,
-                                            ErrorCode.RATE_LIMIT_EXCEEDED,
-                                            "API key exceeded RPM limit (" + keyInfo.rpmLimit() + "/min)",
-                                            requestId
-                                    );
-                                }
-
-                                boolean enforceTpm = tpmRateLimiter != null
-                                        && keyInfo.tpmLimit() > 0
-                                        && HttpMethod.POST.equals(exchange.getRequest().getMethod())
-                                        && path.startsWith("/v1/chat/completions");
-
-                                if (!enforceTpm) {
-                                    return forwardVerified(exchange, chain, keyInfo, requestId, 0);
-                                }
-
+                    // Evaluate TPM before committing RPM ZADD so TPM-rejected requests do not burn a 60s RPM slot
+                    Mono<Integer> tpmGate = enforceTpm
+                            ? Mono.defer(() -> {
                                 int estimatedTokens = tpmRateLimiter.estimatePromptTokens(exchange.getRequest());
                                 return tpmRateLimiter.check(keyInfo.keyId(), keyInfo.tpmLimit(), estimatedTokens)
                                         .flatMap(tpmDecision -> {
                                             exchange.getResponse().getHeaders().set("X-RateLimit-Limit-Tokens", String.valueOf(keyInfo.tpmLimit()));
                                             exchange.getResponse().getHeaders().set("X-RateLimit-Remaining-Tokens", String.valueOf(tpmDecision.remaining()));
-
                                             if (!tpmDecision.allowed()) {
                                                 recordRateLimitRejected("tpm");
                                                 exchange.getResponse().getHeaders().set("Retry-After", "10");
-                                                return writeError(
+                                                return GatewaySecuritySupport.writeError(
                                                         exchange,
+                                                        objectMapper,
                                                         ErrorCode.RATE_LIMIT_EXCEEDED,
                                                         "API key exceeded TPM limit (" + keyInfo.tpmLimit() + " tokens/min, estimated=" + estimatedTokens + ")",
                                                         requestId
-                                                );
+                                                ).then(Mono.empty());
                                             }
-                                            return forwardVerified(exchange, chain, keyInfo, requestId, estimatedTokens);
+                                            return Mono.just(estimatedTokens);
                                         });
-                            });
+                            })
+                            : Mono.just(0);
+
+                    return tpmGate.flatMap(estimatedTokens -> {
+                        // Use a server-generated unique member so clients cannot bypass RPM by repeating X-Request-Id
+                        String rpmMember = UUID.randomUUID().toString();
+                        return rpmRateLimiter.check(keyInfo.keyId(), keyInfo.rpmLimit(), rpmMember)
+                                .flatMap(rpmDecision -> {
+                                    exchange.getResponse().getHeaders().set("X-RateLimit-Limit", String.valueOf(keyInfo.rpmLimit()));
+                                    exchange.getResponse().getHeaders().set("X-RateLimit-Remaining", String.valueOf(rpmDecision.remaining()));
+
+                                    if (!rpmDecision.allowed()) {
+                                        recordRateLimitRejected("rpm");
+                                        exchange.getResponse().getHeaders().set("Retry-After", "60");
+                                        return GatewaySecuritySupport.writeError(
+                                                exchange,
+                                                objectMapper,
+                                                ErrorCode.RATE_LIMIT_EXCEEDED,
+                                                "API key exceeded RPM limit (" + keyInfo.rpmLimit() + "/min)",
+                                                requestId
+                                        );
+                                    }
+                                    return forwardVerified(exchange, chain, keyInfo, requestId, estimatedTokens);
+                                });
+                    });
                 });
     }
 
@@ -222,64 +221,9 @@ public class ApiKeyAuthAndRateLimitFilter implements GlobalFilter, Ordered {
         headers.remove(QuotaFlowConstants.HEADER_ALERT_THRESHOLD);
     }
 
-    private String generateRequestId() {
-        return "req-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
-    }
-
-    private boolean hasUnsafePathSyntax(String path) {
-        if (path == null || path.isEmpty()) {
-            return false;
-        }
-        String lower = path.toLowerCase();
-        return lower.contains(";")
-                || lower.contains("..")
-                || lower.contains("//")
-                || lower.contains("/./")
-                || lower.endsWith("/.")
-                || lower.contains("\\")
-                || lower.contains("%2e")
-                || lower.contains("%2f")
-                || lower.contains("%3b")
-                || lower.contains("%5c");
-    }
-
     private void recordRateLimitRejected(String dimension) {
         if (meterRegistry != null) {
             meterRegistry.counter("quotaflow_gateway_ratelimit_rejected_total", "dimension", dimension).increment();
         }
-    }
-
-    private boolean isValidAdminToken(String supplied) {
-        if (adminToken.isEmpty() || supplied == null || supplied.isBlank()) {
-            return false;
-        }
-        return MessageDigest.isEqual(
-                adminToken.getBytes(StandardCharsets.UTF_8),
-                supplied.trim().getBytes(StandardCharsets.UTF_8)
-        );
-    }
-
-    private String extractBearerToken(String authHeader) {
-        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
-            return null;
-        }
-        String token = authHeader.substring(7).trim();
-        return token.isEmpty() ? null : token;
-    }
-
-    private Mono<Void> writeError(ServerWebExchange exchange, ErrorCode errorCode, String message, String requestId) {
-        ServerHttpResponse response = exchange.getResponse();
-        response.setStatusCode(HttpStatusCode.valueOf(errorCode.httpStatus()));
-        response.getHeaders().set(QuotaFlowConstants.HEADER_REQUEST_ID, requestId);
-        response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
-        byte[] payload;
-        try {
-            payload = objectMapper.writeValueAsBytes(ApiResponse.fail(errorCode, message, requestId));
-        } catch (Exception e) {
-            payload = ("{\"code\":\"" + errorCode.code() + "\",\"message\":\"" + message + "\"}")
-                    .getBytes(StandardCharsets.UTF_8);
-        }
-        DataBuffer buffer = response.bufferFactory().wrap(payload);
-        return response.writeWith(Mono.just(buffer));
     }
 }

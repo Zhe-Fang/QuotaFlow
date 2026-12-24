@@ -19,13 +19,14 @@ import com.quotaflow.tenant.repository.TenantRepository;
 import com.quotaflow.tenant.repository.UpstreamChannelRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
-import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -49,6 +50,8 @@ public class TenantManagementService {
     private final UpstreamChannelRepository upstreamChannelRepository;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
+    private final ChannelUrlValidator channelUrlValidator;
+    private final TransactionTemplate transactionTemplate;
 
     public TenantManagementService(
             TenantRepository tenantRepository,
@@ -58,12 +61,29 @@ public class TenantManagementService {
             StringRedisTemplate redisTemplate,
             ObjectMapper objectMapper
     ) {
+        this(tenantRepository, apiKeyRepository, modelPricingRepository, upstreamChannelRepository,
+                redisTemplate, objectMapper, new ChannelUrlValidator(), null);
+    }
+
+    @Autowired
+    public TenantManagementService(
+            TenantRepository tenantRepository,
+            ApiKeyRepository apiKeyRepository,
+            ModelPricingRepository modelPricingRepository,
+            UpstreamChannelRepository upstreamChannelRepository,
+            StringRedisTemplate redisTemplate,
+            ObjectMapper objectMapper,
+            ChannelUrlValidator channelUrlValidator,
+            TransactionTemplate transactionTemplate
+    ) {
         this.tenantRepository = tenantRepository;
         this.apiKeyRepository = apiKeyRepository;
         this.modelPricingRepository = modelPricingRepository;
         this.upstreamChannelRepository = upstreamChannelRepository;
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
+        this.channelUrlValidator = channelUrlValidator != null ? channelUrlValidator : new ChannelUrlValidator();
+        this.transactionTemplate = transactionTemplate;
     }
 
     /**
@@ -185,10 +205,12 @@ public class TenantManagementService {
         return tenantRepository.save(entity);
     }
 
+    @Transactional(readOnly = true)
     public List<TenantEntity> listTenants() {
         return tenantRepository.findAll();
     }
 
+    @Transactional(readOnly = true)
     public TenantEntity getTenant(Long tenantId) {
         return tenantRepository.findById(tenantId)
                 .orElseThrow(() -> new QuotaFlowException(ErrorCode.TENANT_NOT_FOUND, "Tenant not found: " + tenantId));
@@ -271,24 +293,39 @@ public class TenantManagementService {
         return saved;
     }
 
+    @Transactional(readOnly = true)
     public List<ModelPricingEntity> listModels() {
         return modelPricingRepository.findAll();
     }
 
-    @Transactional
+    @Transactional(readOnly = true)
+    public List<ModelPricingEntity> listEnabledModels() {
+        return modelPricingRepository.findByEnabledTrue();
+    }
+
+    /**
+     * Validates URL (including DNS SSRF checks) BEFORE opening a database transaction so
+     * blocking network resolution never holds a JDBC connection.
+     */
     public UpstreamChannelEntity createChannel(String name, String baseUrl, String apiKey, int priority, int timeoutMs) {
-        String trimmedUrl = validateChannelBaseUrl(baseUrl);
-        int validatedTimeoutMs = validateTimeoutMs(timeoutMs);
-        UpstreamChannelEntity entity = new UpstreamChannelEntity();
-        entity.setName(name.trim());
-        entity.setBaseUrl(trimmedUrl);
-        entity.setApiKey(apiKey == null ? "" : apiKey.trim());
-        entity.setPriority(priority);
-        entity.setTimeoutMs(validatedTimeoutMs);
-        entity.setEnabled(true);
-        UpstreamChannelEntity saved = upstreamChannelRepository.save(entity);
-        runAfterCommit(this::evictAllModelRouteCaches);
-        return saved;
+        String trimmedUrl = channelUrlValidator.validateBaseUrl(baseUrl);
+        int validatedTimeoutMs = channelUrlValidator.validateTimeoutMs(timeoutMs);
+        java.util.function.Supplier<UpstreamChannelEntity> action = () -> {
+            UpstreamChannelEntity entity = new UpstreamChannelEntity();
+            entity.setName(name.trim());
+            entity.setBaseUrl(trimmedUrl);
+            entity.setApiKey(apiKey == null ? "" : apiKey.trim());
+            entity.setPriority(priority);
+            entity.setTimeoutMs(validatedTimeoutMs);
+            entity.setEnabled(true);
+            UpstreamChannelEntity saved = upstreamChannelRepository.save(entity);
+            runAfterCommit(this::evictAllModelRouteCaches);
+            return saved;
+        };
+        if (transactionTemplate != null) {
+            return transactionTemplate.execute(status -> action.get());
+        }
+        return action.get();
     }
 
     @Transactional
@@ -306,13 +343,9 @@ public class TenantManagementService {
         return saved;
     }
 
+    @Transactional(readOnly = true)
     public List<UpstreamChannelEntity> listChannels() {
-        return upstreamChannelRepository.findAll().stream()
-                .sorted((a, b) -> {
-                    int p = Integer.compare(a.getPriority(), b.getPriority());
-                    return p != 0 ? p : Long.compare(a.getId(), b.getId());
-                })
-                .toList();
+        return upstreamChannelRepository.findAllByOrderByPriorityAscIdAsc();
     }
 
     private void evictAllModelRouteCaches() {
@@ -346,66 +379,6 @@ public class TenantManagementService {
         } else {
             action.run();
         }
-    }
-
-    private String validateChannelBaseUrl(String rawBaseUrl) {
-        if (rawBaseUrl == null || rawBaseUrl.isBlank()) {
-            throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Channel baseUrl must not be blank");
-        }
-        String trimmed = rawBaseUrl.trim();
-        if (trimmed.startsWith("mock://")) {
-            return trimmed;
-        }
-        URI uri;
-        try {
-            uri = URI.create(trimmed);
-        } catch (IllegalArgumentException e) {
-            throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Invalid channel baseUrl: " + trimmed);
-        }
-        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-        if (!"http".equals(scheme) && !"https".equals(scheme)) {
-            throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Channel baseUrl must use http://, https://, or mock://");
-        }
-        String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
-        String cleanHost = host.startsWith("[") && host.endsWith("]")
-                ? host.substring(1, host.length() - 1)
-                : host;
-        if (cleanHost.isEmpty()
-                || cleanHost.startsWith("169.254.")
-                || cleanHost.contains("169.254.")
-                || "100.100.100.200".equals(cleanHost)
-                || "0.0.0.0".equals(cleanHost)
-                || "::".equals(cleanHost)
-                || "metadata.google.internal".equals(cleanHost)
-                || cleanHost.startsWith("quotaflow-")
-                || java.util.Set.of(
-                        "tenant-service", "billing-service", "ledger-service",
-                        "gateway", "nacos", "mysql", "redis", "rabbitmq"
-                ).contains(cleanHost)) {
-            throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Blocked restricted or internal host in channel baseUrl: " + host);
-        }
-        try {
-            for (java.net.InetAddress addr : java.net.InetAddress.getAllByName(cleanHost)) {
-                if (addr.isLinkLocalAddress() || addr.isAnyLocalAddress() || addr.isSiteLocalAddress()) {
-                    throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Blocked private/link-local address in channel baseUrl: " + host);
-                }
-            }
-        } catch (QuotaFlowException qfe) {
-            throw qfe;
-        } catch (Exception ignored) {
-            // Allow unresolvable hosts in offline unit tests (runtime HTTP call will fail safely)
-        }
-        return trimmed;
-    }
-
-    private int validateTimeoutMs(int timeoutMs) {
-        if (timeoutMs <= 0) {
-            return 8000;
-        }
-        if (timeoutMs < 500 || timeoutMs > 120_000) {
-            throw new QuotaFlowException(ErrorCode.BAD_REQUEST, "Channel timeoutMs must be between 500 and 120000 ms");
-        }
-        return timeoutMs;
     }
 
     private Duration ttlWithJitter(Duration base) {

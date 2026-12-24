@@ -5,13 +5,7 @@ package com.quotaflow.billing.service;
  * Prevents stream failover from splicing a second completion onto the same HTTP response stream,
  * while allowing billing to settle delivered partial tokens instead of issuing a full refund.
  */
-public class MidStreamUpstreamAbortException extends RuntimeException {
-
-    private final String channelName;
-    private final int promptTokens;
-    private final int partialCompletionTokens;
-    private final int streamedChars;
-    private final int chunksDelivered;
+public class MidStreamUpstreamAbortException extends PartialStreamException {
 
     public MidStreamUpstreamAbortException(
             String channelName,
@@ -21,17 +15,14 @@ public class MidStreamUpstreamAbortException extends RuntimeException {
             int chunksDelivered,
             Throwable cause
     ) {
-        super("Upstream channel '" + channelName + "' aborted mid-stream after delivering " + chunksDelivered + " chunk(s)", cause);
-        this.channelName = channelName;
-        this.promptTokens = promptTokens;
-        this.partialCompletionTokens = partialCompletionTokens;
-        this.streamedChars = streamedChars;
-        this.chunksDelivered = chunksDelivered;
+        super(
+                "Upstream channel '" + channelName + "' aborted mid-stream after delivering " + chunksDelivered + " chunk(s)",
+                channelName,
+                promptTokens,
+                partialCompletionTokens,
+                streamedChars,
+                chunksDelivered,
+                cause
+        );
     }
-
-    public String getChannelName() { return channelName; }
-    public int getPromptTokens() { return promptTokens; }
-    public int getPartialCompletionTokens() { return partialCompletionTokens; }
-    public int getStreamedChars() { return streamedChars; }
-    public int getChunksDelivered() { return chunksDelivered; }
 }

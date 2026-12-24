@@ -23,8 +23,7 @@ public class OpenAiModelsController {
 
     @GetMapping("/v1/models")
     public ModelListResponse listModels() {
-        List<ModelItem> items = service.listModels().stream()
-                .filter(ModelPricingEntity::isEnabled)
+        List<ModelItem> items = service.listEnabledModels().stream()
                 .map(m -> new ModelItem(
                         m.getModelName(),
                         "model",

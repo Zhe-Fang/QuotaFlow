@@ -99,6 +99,22 @@ class GatewayCacheAndTpmUnitTest {
     }
 
     @Test
+    void evictsCorruptedL2RedisCacheEntryBeforeFallingBackToL3() {
+        String rawKey = "qf_corrupt_l2_key";
+        String keyHash = ApiKeyHashUtil.sha256Hex(rawKey);
+        String redisKey = QuotaFlowConstants.REDIS_API_KEY_CACHE + keyHash;
+
+        when(redisTemplate.opsForValue()).thenReturn(valueOps);
+        when(valueOps.get(redisKey)).thenReturn(Mono.just("{not-valid-json"));
+        when(redisTemplate.delete(redisKey)).thenReturn(Mono.just(1L));
+
+        StepVerifier.create(verifier.verify(rawKey))
+                .expectNextMatches(r -> !r.valid())
+                .verifyComplete();
+        verify(redisTemplate).delete(redisKey);
+    }
+
+    @Test
     void blankApiKeyReturnsInvalidImmediately() {
         StepVerifier.create(verifier.verify("   "))
                 .expectNextMatches(r -> !r.valid())
@@ -111,7 +127,7 @@ class GatewayCacheAndTpmUnitTest {
 
         // Spoofed X-Estimated-Tokens: 1 MUST be ignored (anti-bypass); falls back to Content-Length
         MockServerHttpRequest spoofed = MockServerHttpRequest.post("/v1/chat/completions")
-                .header(QuotaFlowConstants.HEADER_ESTIMATED_TOKENS, "1")
+                .header("X-Estimated-Tokens", "1")
                 .header("Content-Length", "3000")
                 .build();
         assertEquals(1000, tpmLimiter.estimatePromptTokens(spoofed));

@@ -251,6 +251,9 @@ export function createDemoHandler() {
     return { byModel: Array.from(byModelMap.values()), byChannel: Array.from(byChannelMap.values()) };
   }
 
+  const seenIdempotencyKeys = new Set<string>();
+  const rpmHits = new Map<string, number[]>();
+
   return async function handleDemoFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response | null> {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const url = new URL(rawUrl, 'http://localhost:8080');
@@ -327,17 +330,26 @@ export function createDemoHandler() {
       const totalTopupMicroUsd = wallet?.totalTopupMicroUsd ?? 0;
       const expectedBalanceMicroUsd = totalTopupMicroUsd - ledgerTotalCostMicroUsd;
       const redisBalanceMicroUsd = wallet?.redisBalanceMicroUsd ?? 0;
+      const driftMicroUsd = redisBalanceMicroUsd - expectedBalanceMicroUsd;
+      const autoRepair = url.searchParams.get('autoRepair') === 'true';
+      let repaired = false;
+      if (autoRepair && driftMicroUsd !== 0 && wallet) {
+        wallet.redisBalanceMicroUsd = expectedBalanceMicroUsd;
+        wallet.mysqlBalanceMicroUsd = expectedBalanceMicroUsd;
+        wallet.aligned = true;
+        repaired = true;
+      }
       return ok({
         tenantId,
         totalTopupMicroUsd,
         ledgerTotalRequests: rows.length,
         ledgerTotalCostMicroUsd,
         expectedBalanceMicroUsd,
-        redisBalanceMicroUsd,
+        redisBalanceMicroUsd: wallet?.redisBalanceMicroUsd ?? redisBalanceMicroUsd,
         mysqlBalanceMicroUsd: wallet?.mysqlBalanceMicroUsd ?? 0,
-        driftMicroUsd: redisBalanceMicroUsd - expectedBalanceMicroUsd,
-        balanced: true,
-        repaired: url.searchParams.get('autoRepair') === 'true',
+        driftMicroUsd: repaired ? 0 : driftMicroUsd,
+        balanced: repaired || driftMicroUsd === 0,
+        repaired,
         checkedAt: new Date().toISOString(),
       });
     }
@@ -350,7 +362,7 @@ export function createDemoHandler() {
         id,
         name: String(body.name || `Team-${id}`),
         status: 'ACTIVE',
-        alertThresholdMicroUsd: Number(body.alertThresholdMicroUsd || 1_000_000),
+        alertThresholdMicroUsd: Number(body.alertThresholdMicroUsd ?? 1_000_000),
         createdAt: new Date().toISOString(),
       };
       state.tenants.push(tenant);
@@ -399,15 +411,15 @@ export function createDemoHandler() {
       const modelName = String(body.modelName || 'custom-model');
       let model = state.models.find((m) => m.modelName === modelName);
       if (model) {
-        model.inputPricePer1kMicroUsd = Number(body.inputPricePer1kMicroUsd || model.inputPricePer1kMicroUsd);
-        model.outputPricePer1kMicroUsd = Number(body.outputPricePer1kMicroUsd || model.outputPricePer1kMicroUsd);
+        model.inputPricePer1kMicroUsd = Number(body.inputPricePer1kMicroUsd ?? model.inputPricePer1kMicroUsd);
+        model.outputPricePer1kMicroUsd = Number(body.outputPricePer1kMicroUsd ?? model.outputPricePer1kMicroUsd);
       } else {
         model = {
           id: state.models.length + 1,
           modelName,
-          inputPricePer1kMicroUsd: Number(body.inputPricePer1kMicroUsd || 1000),
-          outputPricePer1kMicroUsd: Number(body.outputPricePer1kMicroUsd || 3000),
-          defaultMaxTokens: Number(body.defaultMaxTokens || 1024),
+          inputPricePer1kMicroUsd: Number(body.inputPricePer1kMicroUsd ?? 1000),
+          outputPricePer1kMicroUsd: Number(body.outputPricePer1kMicroUsd ?? 3000),
+          defaultMaxTokens: Number(body.defaultMaxTokens ?? 1024),
           enabled: true,
         };
         state.models.push(model);
@@ -422,8 +434,8 @@ export function createDemoHandler() {
         id: state.channels.length + 1,
         name: String(body.name || 'custom-channel'),
         baseUrl: String(body.baseUrl || 'mock://custom'),
-        priority: Number(body.priority || 10),
-        timeoutMs: Number(body.timeoutMs || 15000),
+        priority: Number(body.priority ?? 10),
+        timeoutMs: Number(body.timeoutMs ?? 15000),
         enabled: true,
       };
       state.channels.push(ch);
@@ -433,7 +445,10 @@ export function createDemoHandler() {
     const toggleChMatch = path.match(/^\/api\/tenant\/channels\/(\d+)\/toggle$/);
     if (toggleChMatch && method === 'POST') {
       const ch = state.channels.find((c) => c.id === Number(toggleChMatch[1]));
-      if (ch) ch.enabled = !ch.enabled;
+      if (ch) {
+        const explicit = url.searchParams.get('enabled');
+        ch.enabled = explicit === 'true' ? true : explicit === 'false' ? false : !ch.enabled;
+      }
       return ok(ch || null);
     }
 
@@ -446,11 +461,42 @@ export function createDemoHandler() {
 
     if (path === '/v1/chat/completions' && method === 'POST') {
       const body = parseBody(init);
+      const reqHeaders = new Headers(init?.headers);
+      const authHeader = reqHeaders.get('Authorization') || '';
+      const rawKey = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const isSandboxKey = rawKey === 'qf_live_demolab_rate_test_2026';
+      const idemKey = (reqHeaders.get('Idempotency-Key') || '').trim();
       const modelName = String(body.model || 'gpt-6.1-sol');
       const messages = Array.isArray(body.messages) ? body.messages : [];
       const prompt = String((messages[messages.length - 1] as { content?: unknown } | undefined)?.content || '');
       const stream = Boolean(body.stream);
       const reqId = `req-demo-${Math.random().toString(16).slice(2, 10)}`;
+
+      if (idemKey) {
+        const scopedIdem = `${isSandboxKey ? 2 : 1}:${idemKey}`;
+        if (seenIdempotencyKeys.has(scopedIdem)) {
+          return jsonResponse(
+            { code: 'QF_409_DUPLICATE_REQUEST', message: `Duplicate request detected for Idempotency-Key: ${idemKey}`, requestId: reqId },
+            409,
+            { 'X-Request-Id': reqId },
+          );
+        }
+        seenIdempotencyKeys.add(scopedIdem);
+      }
+
+      if (isSandboxKey) {
+        const nowMs = Date.now();
+        const bucket = (rpmHits.get(rawKey) || []).filter((ts) => nowMs - ts < 60_000);
+        if (bucket.length >= 5) {
+          return jsonResponse(
+            { code: 'QF_429_RATE_LIMIT_EXCEEDED', message: 'API key exceeded RPM limit (5/min)', requestId: reqId },
+            429,
+            { 'X-Request-Id': reqId, 'Retry-After': '60' },
+          );
+        }
+        bucket.push(nowMs);
+        rpmHits.set(rawKey, bucket);
+      }
 
       if (prompt.includes('[SIMULATE_ALL_FAIL]')) {
         return jsonResponse(
@@ -466,15 +512,16 @@ export function createDemoHandler() {
       const totalTokens = promptTokens + completionTokens;
       const modelEntity = state.models.find((m) => m.modelName === modelName);
       const cost = computeCost(modelEntity, promptTokens, completionTokens);
-      const wallet = state.wallets[0];
+      const tenantId = isSandboxKey ? 2 : 1;
+      const wallet = state.wallets.find((w) => w.tenantId === tenantId) || state.wallets[0];
       wallet.redisBalanceMicroUsd = Math.max(0, wallet.redisBalanceMicroUsd - cost);
       wallet.mysqlBalanceMicroUsd = wallet.redisBalanceMicroUsd;
 
       state.usage.unshift({
         id: state.nextId++,
         requestId: reqId,
-        tenantId: 1,
-        apiKeyId: 1,
+        tenantId: wallet.tenantId,
+        apiKeyId: isSandboxKey ? 2 : 1,
         modelName,
         channelName,
         promptTokens,

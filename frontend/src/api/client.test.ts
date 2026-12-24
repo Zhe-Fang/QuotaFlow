@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   UnauthorizedError,
   apiJson,
+  buildTenantNameMap,
   formatAlertType,
   formatChannelName,
   formatNum,
@@ -12,6 +13,7 @@ import {
   formatUsd,
   getAdminToken,
   isApiKeyActive,
+  registerUnauthorizedHandler,
   setAdminToken,
 } from './client';
 
@@ -118,7 +120,9 @@ describe('admin token storage & apiJson', () => {
     expect(v1Headers.get('X-Admin-Token')).toBeNull();
   });
 
-  it('throws UnauthorizedError on 401 for /api/** and surfaces message on errors', async () => {
+  it('throws UnauthorizedError on 401 for /api/**, notifies handler, and surfaces message on errors', async () => {
+    const onUnauthorized = vi.fn();
+    registerUnauthorizedHandler(onUnauthorized);
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({ message: 'unauthorized' }), { status: 401 }))
@@ -126,6 +130,11 @@ describe('admin token storage & apiJson', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     await expect(apiJson('/api/ledger/summary')).rejects.toBeInstanceOf(UnauthorizedError);
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
     await expect(apiJson('/v1/chat/completions', { method: 'POST' })).rejects.toThrow('Quota exceeded');
+    registerUnauthorizedHandler(null);
+
+    const map = buildTenantNameMap([{ id: 1, name: 'Core', status: 'ACTIVE', alertThresholdMicroUsd: 0 }]);
+    expect(map.get(1)).toBe('Core');
   });
 });

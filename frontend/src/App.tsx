@@ -15,8 +15,10 @@ import {
   apiJson,
   formatUsd,
   getAdminToken,
+  registerUnauthorizedHandler,
   setAdminToken,
 } from './api/client';
+import { isDemoMode } from './api/env';
 import { AdminModal } from './components/AdminModal';
 import { AlertsPage } from './components/AlertsPage';
 import { ChannelsModelsPage } from './components/ChannelsModelsPage';
@@ -26,7 +28,6 @@ import { PlaygroundPage } from './components/PlaygroundPage';
 import { Sidebar, ViewId } from './components/Sidebar';
 import { TenantsKeysPage } from './components/TenantsKeysPage';
 import { TraceDrawer } from './components/TraceDrawer';
-import { isDemoMode } from './api/demoMock';
 
 interface ToastItem {
   id: number;
@@ -55,6 +56,8 @@ export function App() {
   const [nextCursor, setNextCursor] = useState<number | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const ledgerEpochRef = useRef(0);
+  const ledgerTenantFilterRef = useRef('');
+  const toastTimersRef = useRef<number[]>([]);
   const [alerts, setAlerts] = useState<AlertRecord[]>([]);
   const [tenants, setTenants] = useState<TenantEntity[]>([]);
   const [keys, setKeys] = useState<ApiKeyEntity[]>([]);
@@ -69,9 +72,24 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
+    ledgerTenantFilterRef.current = ledgerTenantFilter;
+  }, [ledgerTenantFilter]);
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers) {
+        window.clearTimeout(timer);
+      }
+      timers.length = 0;
+    };
+  }, []);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSelectedTrace(null);
+        setAdminModalOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -81,9 +99,11 @@ export function App() {
   const notify = useCallback((message: string, isError = false) => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
     setToasts((prev) => [...prev, { id, message, isError }]);
-    setTimeout(() => {
+    const timer = window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
+      toastTimersRef.current = toastTimersRef.current.filter((t) => t !== timer);
     }, 3000);
+    toastTimersRef.current.push(timer);
   }, []);
 
   const handleAuthError = useCallback((err: unknown, fallback: string) => {
@@ -97,13 +117,23 @@ export function App() {
     }
   }, [notify]);
 
-  const refreshAll = useCallback(async (tenantOverride?: string) => {
+  useEffect(() => {
+    registerUnauthorizedHandler(() => {
+      setAdminToken('');
+      setUnlocked(false);
+      setAdminError('管理口令无效或已过期，请重新输入。');
+      setAdminModalOpen(true);
+    });
+    return () => registerUnauthorizedHandler(null);
+  }, []);
+
+  const refreshAll = useCallback(async () => {
     if (!getAdminToken()) {
       setUnlocked(false);
       setAdminModalOpen(true);
       return;
     }
-    const activeTenant = tenantOverride !== undefined ? tenantOverride : ledgerTenantFilter;
+    const activeTenant = ledgerTenantFilterRef.current;
     const epoch = ++ledgerEpochRef.current;
     const pageUrl = activeTenant
       ? `/api/ledger/usage/page?limit=25&tenantId=${encodeURIComponent(activeTenant)}`
@@ -138,11 +168,14 @@ export function App() {
       setChannels(chRes.data || []);
       setUnlocked(true);
     } catch (err) {
+      if (epoch !== ledgerEpochRef.current) return;
       handleAuthError(err, '数据加载失败');
     } finally {
-      setLoading(false);
+      if (epoch === ledgerEpochRef.current) {
+        setLoading(false);
+      }
     }
-  }, [handleAuthError, ledgerTenantFilter]);
+  }, [handleAuthError]);
 
   useEffect(() => {
     if (getAdminToken()) {
@@ -219,7 +252,27 @@ export function App() {
 
   async function handleLedgerTenantFilterChange(tenantId: string) {
     setLedgerTenantFilter(tenantId);
-    await refreshAll(tenantId);
+    ledgerTenantFilterRef.current = tenantId;
+    if (!getAdminToken()) return;
+    const epoch = ++ledgerEpochRef.current;
+    const pageUrl = tenantId
+      ? `/api/ledger/usage/page?limit=25&tenantId=${encodeURIComponent(tenantId)}`
+      : '/api/ledger/usage/page?limit=25';
+    setLoading(true);
+    try {
+      const pageRes = await apiJson<CursorPage<UsageRecord>>(pageUrl);
+      if (epoch !== ledgerEpochRef.current) return;
+      setUsage(pageRes.data?.items || []);
+      setNextCursor(pageRes.data?.nextCursorId ?? null);
+      setHasMore(Boolean(pageRes.data?.hasMore));
+    } catch (err) {
+      if (epoch !== ledgerEpochRef.current) return;
+      handleAuthError(err, '加载账本筛选失败');
+    } finally {
+      if (epoch === ledgerEpochRef.current) {
+        setLoading(false);
+      }
+    }
   }
 
   async function handleLoadMoreLedger() {
@@ -286,7 +339,7 @@ export function App() {
               href="https://github.com/Zhe-Fang/QuotaFlow"
               target="_blank"
               rel="noreferrer"
-              style={{ color: 'var(--accent, #2563eb)', fontWeight: 600, whiteSpace: 'nowrap' }}
+              style={{ color: 'var(--bar-primary, #2563eb)', fontWeight: 600, whiteSpace: 'nowrap' }}
             >
               GitHub 完整 Docker 部署 →
             </a>

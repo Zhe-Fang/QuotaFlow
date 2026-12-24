@@ -25,6 +25,7 @@ export function ChannelsModelsPage({ channels, models, onRefresh, onNotify }: Ch
   const [mdInUsdPerM, setMdInUsdPerM] = useState('0.50');
   const [mdOutUsdPerM, setMdOutUsdPerM] = useState('1.50');
   const [mdMax, setMdMax] = useState(1024);
+  const [submitting, setSubmitting] = useState(false);
 
   function fillDeepSeekPreset() {
     setChName('deepseek-live');
@@ -34,7 +35,9 @@ export function ChannelsModelsPage({ channels, models, onRefresh, onNotify }: Ch
   }
 
   async function handleAddChannel() {
+    if (submitting) return;
     if (!chName.trim() || !chUrl.trim()) return onNotify('请填写渠道名称与接口地址', true);
+    setSubmitting(true);
     try {
       await apiJson('/api/tenant/channels', {
         method: 'POST',
@@ -54,23 +57,31 @@ export function ChannelsModelsPage({ channels, models, onRefresh, onNotify }: Ch
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '添加渠道失败', true);
+    } finally {
+      setSubmitting(false);
     }
   }
 
   async function handleToggleChannel(ch: UpstreamChannelEntity) {
+    if (submitting) return;
+    setSubmitting(true);
     try {
       await apiJson(`/api/tenant/channels/${ch.id}/toggle?enabled=${!ch.enabled}`, { method: 'POST' });
       onNotify(`${ch.name} 已${!ch.enabled ? '启用' : '停用'}`);
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '更新渠道状态失败', true);
+    } finally {
+      setSubmitting(false);
     }
   }
 
   async function handleSaveModel() {
+    if (submitting) return;
     if (!mdName.trim()) return onNotify('请填写模型名称', true);
     const inputPricePer1kMicroUsd = Math.max(0, Math.round((Number(mdInUsdPerM) || 0) * 1000));
     const outputPricePer1kMicroUsd = Math.max(0, Math.round((Number(mdOutUsdPerM) || 0) * 1000));
+    setSubmitting(true);
     try {
       await apiJson('/api/tenant/models', {
         method: 'POST',
@@ -87,6 +98,8 @@ export function ChannelsModelsPage({ channels, models, onRefresh, onNotify }: Ch
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '保存模型失败', true);
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -296,7 +309,7 @@ export function ChannelsModelsPage({ channels, models, onRefresh, onNotify }: Ch
               />
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button type="button" className="btn btn-primary btn-sm" onClick={handleSaveModel}>
+              <button type="button" className="btn btn-primary btn-sm" onClick={handleSaveModel} disabled={submitting}>
                 保存定价
               </button>
             </div>

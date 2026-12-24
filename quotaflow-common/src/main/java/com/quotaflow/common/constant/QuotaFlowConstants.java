@@ -13,7 +13,6 @@ public final class QuotaFlowConstants {
     public static final String HEADER_API_KEY_ID = "X-Api-Key-Id";
     public static final String HEADER_RPM_LIMIT = "X-Rpm-Limit";
     public static final String HEADER_TPM_LIMIT = "X-Tpm-Limit";
-    public static final String HEADER_ESTIMATED_TOKENS = "X-Estimated-Tokens";
     public static final String HEADER_ESTIMATED_PROMPT_TOKENS = "X-QuotaFlow-Estimated-Prompt-Tokens";
     public static final String HEADER_ALERT_THRESHOLD = "X-Alert-Threshold-MicroUsd";
     public static final String HEADER_COST_MICRO_USD = "X-QuotaFlow-Cost-MicroUsd";

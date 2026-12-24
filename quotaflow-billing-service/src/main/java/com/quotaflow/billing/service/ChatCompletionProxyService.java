@@ -18,6 +18,8 @@ import org.springframework.stereotype.Service;
 import java.io.OutputStream;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Core 6-step metering & proxy pipeline supporting both non-streaming JSON and SSE stream=true:
@@ -263,38 +265,22 @@ public class ChatCompletionProxyService {
             streamResult = upstreamProxyClient.streamWithFailover(
                     prep.route().channels(), effectiveRequest, prep.requestId(), outputStream
             );
-        } catch (ClientDisconnectDuringStreamException disconnect) {
-            // Anti-free-ride settlement: client closed SSE mid-stream after upstream consumed tokens.
-            int partialTotal = disconnect.getPromptTokens() + disconnect.getPartialCompletionTokens();
+        } catch (PartialStreamException partial) {
+            // Anti-free-ride & no-splice guard: settle delivered partial tokens for both client disconnect and mid-stream upstream abort.
+            int partialTotal = partial.getPromptTokens() + partial.getPartialCompletionTokens();
             SettleSummary settled = settleAndEnqueueOutbox(
                     prep,
-                    disconnect.getChannelName(),
-                    disconnect.getPromptTokens(),
-                    disconnect.getPartialCompletionTokens(),
+                    partial.getChannelName(),
+                    partial.getPromptTokens(),
+                    partial.getPartialCompletionTokens(),
                     partialTotal,
                     "PARTIAL"
             );
-            log.warn("Client disconnected mid-stream for requestId={}, channel={}, deliveredChunks={}, "
-                            + "settled partial cost={} microUSD (prevented free-ride rollback), balanceAfter={}",
-                    prep.requestId(), disconnect.getChannelName(), disconnect.getChunksDelivered(),
-                    settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
-            return new StreamSettlementOutcome(true, disconnect.getChannelName(), settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
-        } catch (MidStreamUpstreamAbortException midAbort) {
-            // Upstream failed AFTER streaming chunks: settle delivered partial tokens instead of refunding 100% or splicing
-            int partialTotal = midAbort.getPromptTokens() + midAbort.getPartialCompletionTokens();
-            SettleSummary settled = settleAndEnqueueOutbox(
-                    prep,
-                    midAbort.getChannelName(),
-                    midAbort.getPromptTokens(),
-                    midAbort.getPartialCompletionTokens(),
-                    partialTotal,
-                    "PARTIAL"
-            );
-            log.warn("Upstream aborted mid-stream for requestId={}, channel={}, deliveredChunks={}, "
+            log.warn("Stream interrupted ({}) for requestId={}, channel={}, deliveredChunks={}, "
                             + "settled partial cost={} microUSD, balanceAfter={}",
-                    prep.requestId(), midAbort.getChannelName(), midAbort.getChunksDelivered(),
-                    settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
-            return new StreamSettlementOutcome(true, midAbort.getChannelName(), settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
+                    partial.getClass().getSimpleName(), prep.requestId(), partial.getChannelName(),
+                    partial.getChunksDelivered(), settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
+            return new StreamSettlementOutcome(true, partial.getChannelName(), settled.actualCostMicroUsd(), settled.balanceAfterMicroUsd());
         } catch (Exception ex) {
             rollbackOnFailure(prep, ex);
             throw ex;
@@ -320,11 +306,11 @@ public class ChatCompletionProxyService {
     }
 
     private void rollbackOnFailure(PreparedReservation prep, Exception ex) {
-        RedisQuotaEngine.RollbackResult rollback = quotaEngine.rollback(prep.tenantId(), prep.requestId());
-        if (rollback.isBalanceMissing()) {
-            walletService.ensureBalanceHydrated(prep.tenantId());
-            rollback = quotaEngine.rollback(prep.tenantId(), prep.requestId());
-        }
+        RedisQuotaEngine.RollbackResult rollback = executeWithHydration(
+                prep.tenantId(),
+                () -> quotaEngine.rollback(prep.tenantId(), prep.requestId()),
+                RedisQuotaEngine.RollbackResult::isBalanceMissing
+        );
         quotaEngine.releaseIdempotencyKey(prep.tenantId(), prep.idempotencyKey());
         if (billingMetrics != null) {
             billingMetrics.recordUpstreamFailure(prep.route().modelName());
@@ -347,13 +333,11 @@ public class ChatCompletionProxyService {
                 prep.route().inputPricePer1kMicroUsd(),
                 prep.route().outputPricePer1kMicroUsd()
         );
-        RedisQuotaEngine.SettleResult settleResult = quotaEngine.settle(
-                prep.tenantId(), prep.requestId(), actualCostMicroUsd
+        RedisQuotaEngine.SettleResult settleResult = executeWithHydration(
+                prep.tenantId(),
+                () -> quotaEngine.settle(prep.tenantId(), prep.requestId(), actualCostMicroUsd),
+                RedisQuotaEngine.SettleResult::isBalanceMissing
         );
-        if (settleResult.isBalanceMissing()) {
-            walletService.ensureBalanceHydrated(prep.tenantId());
-            settleResult = quotaEngine.settle(prep.tenantId(), prep.requestId(), actualCostMicroUsd);
-        }
         if (!settleResult.settled()) {
             log.warn("Settlement skipped duplicate/already-finalized reservation for requestId={}, code={}, skipping duplicate outbox",
                     prep.requestId(), settleResult.code());
@@ -419,10 +403,18 @@ public class ChatCompletionProxyService {
     }
 
     private RedisQuotaEngine.ReserveResult reserveWithHydration(Long tenantId, String requestId, long reserveMicroUsd) {
-        RedisQuotaEngine.ReserveResult firstAttempt = quotaEngine.reserve(tenantId, requestId, reserveMicroUsd);
-        if (firstAttempt.isBalanceMissing()) {
+        return executeWithHydration(
+                tenantId,
+                () -> quotaEngine.reserve(tenantId, requestId, reserveMicroUsd),
+                RedisQuotaEngine.ReserveResult::isBalanceMissing
+        );
+    }
+
+    private <T> T executeWithHydration(Long tenantId, Supplier<T> operation, Predicate<T> isBalanceMissing) {
+        T firstAttempt = operation.get();
+        if (isBalanceMissing.test(firstAttempt)) {
             walletService.ensureBalanceHydrated(tenantId);
-            return quotaEngine.reserve(tenantId, requestId, reserveMicroUsd);
+            return operation.get();
         }
         return firstAttempt;
     }

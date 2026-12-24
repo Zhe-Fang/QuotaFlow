@@ -121,7 +121,7 @@ class ChatCompletionRequestAndContractTest {
 
         ChatCompletionRequest updated = fallbackCompletion.withMaxTokens(256);
         assertEquals(256, updated.maxTokens());
-        assertEquals(512, updated.maxCompletionTokens());
+        assertEquals(null, updated.maxCompletionTokens());
         assertEquals("gpt-6.1-sol", updated.model());
         assertEquals(tools, updated.tools());
 

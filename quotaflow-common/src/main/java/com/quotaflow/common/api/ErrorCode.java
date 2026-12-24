@@ -9,7 +9,7 @@ public enum ErrorCode {
     MODEL_NOT_FOUND(404, "QF_404_MODEL_NOT_FOUND", "Model pricing or route not found"),
     DUPLICATE_REQUEST(409, "QF_409_DUPLICATE_REQUEST", "Duplicate request idempotency key"),
     INSUFFICIENT_QUOTA(402, "QF_402_INSUFFICIENT_QUOTA", "Insufficient tenant quota balance"),
-    RATE_LIMIT_EXCEEDED(429, "QF_429_RATE_LIMIT_EXCEEDED", "RPM rate limit exceeded"),
+    RATE_LIMIT_EXCEEDED(429, "QF_429_RATE_LIMIT_EXCEEDED", "Rate limit exceeded (RPM/TPM)"),
     UPSTREAM_UNAVAILABLE(502, "QF_502_UPSTREAM_UNAVAILABLE", "All upstream model channels failed"),
     SERVICE_UNAVAILABLE(503, "QF_503_SERVICE_UNAVAILABLE", "Downstream service temporarily unavailable"),
     INTERNAL_ERROR(500, "QF_500_INTERNAL_ERROR", "Internal server error");

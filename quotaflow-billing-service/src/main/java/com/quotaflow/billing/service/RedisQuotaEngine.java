@@ -21,6 +21,7 @@ public class RedisQuotaEngine {
     private final DefaultRedisScript<List> settleScript;
     private final DefaultRedisScript<List> rollbackScript;
     private final DefaultRedisScript<List> tpmBucketScript;
+    private final DefaultRedisScript<List> activeSummaryScript;
     private final long reserveRedisTtlSeconds;
 
     public RedisQuotaEngine(
@@ -33,6 +34,7 @@ public class RedisQuotaEngine {
         this.settleScript = loadScript("lua/quota_settle.lua");
         this.rollbackScript = loadScript("lua/quota_rollback.lua");
         this.tpmBucketScript = loadScript("lua/tpm_token_bucket.lua");
+        this.activeSummaryScript = loadScript("lua/active_reservations_summary.lua");
     }
 
     private DefaultRedisScript<List> loadScript(String classpathLocation) {
@@ -108,64 +110,34 @@ public class RedisQuotaEngine {
     }
 
     /**
+     * Atomically summarizes genuinely active (status=RESERVED) reservations for a tenant
+     * and prunes stale set entries in a single Redis Lua RTT.
+     * Fails closed by propagating Redis errors so hydration/reconciliation never assumes zero holds.
+     */
+    public ActiveReservationSummary summarizeActiveReservations(Long tenantId) {
+        if (tenantId == null) {
+            return new ActiveReservationSummary(0L, 0L);
+        }
+        List<?> raw = redisTemplate.execute(
+                activeSummaryScript,
+                List.of(activeReserveKey(tenantId)),
+                QuotaFlowConstants.REDIS_RESERVE_PREFIX
+        );
+        return new ActiveReservationSummary(toLong(raw, 0, 0L), toLong(raw, 1, 0L));
+    }
+
+    /**
      * Sums reserved microUSD across all genuinely active (status=RESERVED) reservations for a tenant.
-     * Used during cold balance hydration so re-populating Redis from MySQL never double-credits in-flight holds.
      */
     public long sumActiveReservedMicroUsd(Long tenantId) {
-        if (tenantId == null) {
-            return 0L;
-        }
-        try {
-            String activeKey = activeReserveKey(tenantId);
-            java.util.Set<String> members = redisTemplate.opsForSet().members(activeKey);
-            if (members == null || members.isEmpty()) {
-                return 0L;
-            }
-            long totalReserved = 0L;
-            for (String reqId : members) {
-                String rKey = reserveKey(reqId);
-                Object status = redisTemplate.opsForHash().get(rKey, "status");
-                if ("RESERVED".equals(status)) {
-                    Object amt = redisTemplate.opsForHash().get(rKey, "reserved");
-                    if (amt != null) {
-                        totalReserved = Math.addExact(totalReserved, Long.parseLong(amt.toString()));
-                    }
-                } else {
-                    redisTemplate.opsForSet().remove(activeKey, reqId);
-                }
-            }
-            return totalReserved;
-        } catch (Exception e) {
-            return 0L;
-        }
+        return summarizeActiveReservations(tenantId).totalReservedMicroUsd();
     }
 
     /**
      * Counts genuinely active (status=RESERVED) in-flight reservations for a tenant while pruning stale set entries.
      */
     public long countActiveReservations(Long tenantId) {
-        if (tenantId == null) {
-            return 0L;
-        }
-        try {
-            String activeKey = activeReserveKey(tenantId);
-            java.util.Set<String> members = redisTemplate.opsForSet().members(activeKey);
-            if (members == null || members.isEmpty()) {
-                return 0L;
-            }
-            long active = 0L;
-            for (String reqId : members) {
-                Object status = redisTemplate.opsForHash().get(reserveKey(reqId), "status");
-                if ("RESERVED".equals(status)) {
-                    active++;
-                } else {
-                    redisTemplate.opsForSet().remove(activeKey, reqId);
-                }
-            }
-            return active;
-        } catch (Exception e) {
-            return 0L;
-        }
+        return summarizeActiveReservations(tenantId).activeCount();
     }
 
     /**
@@ -210,6 +182,22 @@ public class RedisQuotaEngine {
         String val = redisTemplate.opsForValue().get(balanceKey(tenantId));
         return val == null ? null : Long.parseLong(val);
     }
+
+    public List<Long> getBalancesBatch(List<Long> tenantIds) {
+        if (tenantIds == null || tenantIds.isEmpty()) {
+            return List.of();
+        }
+        List<String> keys = tenantIds.stream().map(RedisQuotaEngine::balanceKey).toList();
+        List<String> values = redisTemplate.opsForValue().multiGet(keys);
+        java.util.ArrayList<Long> result = new java.util.ArrayList<>(tenantIds.size());
+        for (int i = 0; i < tenantIds.size(); i++) {
+            String v = (values != null && i < values.size()) ? values.get(i) : null;
+            result.add(v == null ? null : Long.parseLong(v));
+        }
+        return result;
+    }
+
+    public record ActiveReservationSummary(long activeCount, long totalReservedMicroUsd) {}
 
     public static String balanceKey(Long tenantId) {
         return QuotaFlowConstants.REDIS_BALANCE_PREFIX + tenantId;

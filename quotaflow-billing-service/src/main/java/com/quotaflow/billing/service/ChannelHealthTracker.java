@@ -6,10 +6,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.util.List;
 
 /**
  * Distributed Redis-backed 3-state circuit breaker (CLOSED -> OPEN -> HALF_OPEN) for upstream LLM channels.
@@ -29,6 +32,7 @@ public class ChannelHealthTracker {
     private static final long PROBE_LEASE_SECONDS = 15L;
 
     private final StringRedisTemplate redisTemplate;
+    private final DefaultRedisScript<List> failureScript;
     private final int failureThreshold;
     private final long failureWindowSeconds;
     private final long cooldownSeconds;
@@ -52,6 +56,9 @@ public class ChannelHealthTracker {
             MeterRegistry meterRegistry
     ) {
         this.redisTemplate = redisTemplate;
+        this.failureScript = new DefaultRedisScript<>();
+        this.failureScript.setLocation(new ClassPathResource("lua/circuit_breaker_failure.lua"));
+        this.failureScript.setResultType(List.class);
         this.failureThreshold = Math.max(1, failureThreshold);
         this.failureWindowSeconds = Math.max(5, failureWindowSeconds);
         this.cooldownSeconds = Math.max(5, cooldownSeconds);
@@ -87,6 +94,10 @@ public class ChannelHealthTracker {
      * - HALF_OPEN: acquires an exclusive distributed probe permit via Redis SET NX EX so only 1 probe runs.
      */
     public RoutePermit tryAcquirePermit(Long channelId, String requestId) {
+        return tryAcquirePermit(channelId, null, requestId);
+    }
+
+    public RoutePermit tryAcquirePermit(Long channelId, String channelName, String requestId) {
         if (channelId == null) {
             return RoutePermit.ALLOW_CLOSED;
         }
@@ -100,9 +111,9 @@ public class ChannelHealthTracker {
                 Boolean acquired = redisTemplate.opsForValue()
                         .setIfAbsent(probeKey(channelId), probeToken, Duration.ofSeconds(PROBE_LEASE_SECONDS));
                 if (Boolean.TRUE.equals(acquired)) {
-                    recordTransition(String.valueOf(channelId), "HALF_OPEN_PROBE");
-                    log.info("Channel id={} is HALF_OPEN -> granted single recovery probe to requestId={}",
-                            channelId, probeToken);
+                    recordTransition(channelName != null ? channelName : String.valueOf(channelId), "HALF_OPEN_PROBE");
+                    log.info("Channel '{}' (id={}) is HALF_OPEN -> granted single recovery probe to requestId={}",
+                            channelName, channelId, probeToken);
                     return RoutePermit.ALLOW_HALF_OPEN_PROBE;
                 }
                 return RoutePermit.REJECT_PROBE_IN_FLIGHT;
@@ -119,50 +130,34 @@ public class ChannelHealthTracker {
             return;
         }
         try {
-            CircuitState currentState = getState(channelId);
-            if (currentState == CircuitState.OPEN) {
-                // Already OPEN: ignore concurrent in-flight failures so they do not escalate backoff prematurely
-                return;
-            }
-            if (currentState == CircuitState.HALF_OPEN) {
-                tripOpen(channelId, channelName, "half-open recovery probe failed");
-                return;
-            }
-
-            String fKey = failKey(channelId);
-            Long count = redisTemplate.opsForValue().increment(fKey);
-            if (count != null && count == 1L) {
-                redisTemplate.expire(fKey, Duration.ofSeconds(failureWindowSeconds));
-            }
-            if (count != null && count >= failureThreshold) {
-                tripOpen(channelId, channelName, count + " failures in " + failureWindowSeconds + "s");
+            List<?> raw = redisTemplate.execute(
+                    failureScript,
+                    List.of(cooldownKey(channelId), halfOpenKey(channelId), failKey(channelId),
+                            probeKey(channelId), openCountKey(channelId)),
+                    String.valueOf(failureThreshold),
+                    String.valueOf(failureWindowSeconds),
+                    String.valueOf(cooldownSeconds),
+                    String.valueOf(MAX_COOLDOWN_SECONDS)
+            );
+            long tripped = toLong(raw, 0, 0L);
+            if (tripped == 1L) {
+                long failCount = toLong(raw, 1, 0L);
+                long consecutiveOpens = toLong(raw, 2, 1L);
+                long backoffCooldown = toLong(raw, 3, cooldownSeconds);
+                recordTransition(channelName != null ? channelName : String.valueOf(channelId), "OPEN");
+                log.warn("Circuit OPEN for channel '{}' (id={}): failCount={} -> cooldown={}s (consecutiveOpens={})",
+                        channelName, channelId, failCount, backoffCooldown, consecutiveOpens);
             }
         } catch (Exception e) {
             log.warn("Failed to record failure for channelId={}: {}", channelId, e.getMessage());
         }
     }
 
-    private void tripOpen(Long channelId, String channelName, String reason) {
-        String ocKey = openCountKey(channelId);
-        Long rawOpens = redisTemplate.opsForValue().increment(ocKey);
-        long consecutiveOpens = (rawOpens != null && rawOpens > 0) ? rawOpens : 1L;
-        if (rawOpens != null && rawOpens == 1L) {
-            redisTemplate.expire(ocKey, Duration.ofMinutes(10));
+    private long toLong(List<?> raw, int idx, long fallback) {
+        if (raw == null || raw.size() <= idx || raw.get(idx) == null) {
+            return fallback;
         }
-
-        long backoffCooldown = Math.min(
-                MAX_COOLDOWN_SECONDS,
-                cooldownSeconds * (1L << Math.min(4, (int) Math.max(0L, consecutiveOpens - 1L)))
-        );
-        long halfOpenTtl = Math.max(backoffCooldown * 4L, 120L);
-
-        redisTemplate.opsForValue().set(cooldownKey(channelId), "1", Duration.ofSeconds(backoffCooldown));
-        redisTemplate.opsForValue().set(halfOpenKey(channelId), "1", Duration.ofSeconds(halfOpenTtl));
-        redisTemplate.delete(failKey(channelId));
-        redisTemplate.delete(probeKey(channelId));
-        recordTransition(channelName != null ? channelName : String.valueOf(channelId), "OPEN");
-        log.warn("Circuit OPEN for channel '{}' (id={}): {} -> cooldown={}s (consecutiveOpens={})",
-                channelName, channelId, reason, backoffCooldown, consecutiveOpens);
+        return ((Number) raw.get(idx)).longValue();
     }
 
     private void recordTransition(String channel, String toState) {
@@ -177,11 +172,13 @@ public class ChannelHealthTracker {
             return;
         }
         try {
-            redisTemplate.delete(failKey(channelId));
-            redisTemplate.delete(cooldownKey(channelId));
-            redisTemplate.delete(halfOpenKey(channelId));
-            redisTemplate.delete(probeKey(channelId));
-            redisTemplate.delete(openCountKey(channelId));
+            redisTemplate.delete(List.of(
+                    failKey(channelId),
+                    cooldownKey(channelId),
+                    halfOpenKey(channelId),
+                    probeKey(channelId),
+                    openCountKey(channelId)
+            ));
         } catch (Exception e) {
             log.warn("Failed to reset health state for channelId={}: {}", channelId, e.getMessage());
         }

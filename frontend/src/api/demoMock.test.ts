@@ -49,4 +49,45 @@ describe('demoMock interactive handler', () => {
     expect(sseText).toContain('chat.completion.chunk');
     expect(sseText).toContain('data: [DONE]');
   });
+
+  it('preserves priority=0, respects explicit toggle param, and enforces 409 idempotency & 429 RPM', async () => {
+    const handler = createDemoHandler();
+
+    const chRes = await handler('/api/tenant/channels', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'deepseek-live', baseUrl: 'https://api.deepseek.com/v1', priority: 0, timeoutMs: 8000 }),
+    });
+    const ch = (await chRes!.json()).data;
+    expect(ch.priority).toBe(0);
+
+    const toggledOff = await handler(`/api/tenant/channels/${ch.id}/toggle?enabled=false`, { method: 'POST' });
+    expect((await toggledOff!.json()).data.enabled).toBe(false);
+    const toggledStillOff = await handler(`/api/tenant/channels/${ch.id}/toggle?enabled=false`, { method: 'POST' });
+    expect((await toggledStillOff!.json()).data.enabled).toBe(false);
+
+    const first = await handler('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'idem-test-1' },
+      body: JSON.stringify({ model: 'gpt-6.1-sol', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    expect(first!.status).toBe(200);
+    const dup = await handler('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'idem-test-1' },
+      body: JSON.stringify({ model: 'gpt-6.1-sol', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    expect(dup!.status).toBe(409);
+
+    const statuses: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      const r = await handler('/v1/chat/completions', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer qf_live_demolab_rate_test_2026' },
+        body: JSON.stringify({ model: 'gpt-6.1-sol', messages: [{ role: 'user', content: `p${i}` }] }),
+      });
+      statuses.push(r!.status);
+    }
+    expect(statuses.slice(0, 5)).toEqual([200, 200, 200, 200, 200]);
+    expect(statuses[5]).toBe(429);
+  });
 });

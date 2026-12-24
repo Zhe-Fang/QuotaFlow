@@ -7,4 +7,5 @@ import java.util.List;
 
 public interface UpstreamChannelRepository extends JpaRepository<UpstreamChannelEntity, Long> {
     List<UpstreamChannelEntity> findByEnabledTrueOrderByPriorityAscIdAsc();
+    List<UpstreamChannelEntity> findAllByOrderByPriorityAscIdAsc();
 }

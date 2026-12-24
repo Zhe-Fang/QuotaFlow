@@ -1,4 +1,5 @@
-import { AlertRecord, TenantEntity, formatAlertType, formatTime, formatUsd } from '../api/client';
+import { useMemo } from 'react';
+import { AlertRecord, TenantEntity, buildTenantNameMap, formatAlertType, formatTime, formatUsd } from '../api/client';
 
 interface AlertsPageProps {
   alerts: AlertRecord[];
@@ -6,9 +7,10 @@ interface AlertsPageProps {
 }
 
 export function AlertsPage({ alerts, tenants }: AlertsPageProps) {
+  const tenantNames = useMemo(() => buildTenantNameMap(tenants), [tenants]);
   const tenantName = (id: number) => {
-    const t = tenants.find((item) => item.id === id);
-    return t ? `${t.name} (#${t.id})` : `Tenant #${id}`;
+    const name = tenantNames.get(Number(id));
+    return name ? `${name} (#${id})` : `Tenant #${id}`;
   };
 
   return (

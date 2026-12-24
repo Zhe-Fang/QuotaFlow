@@ -8,6 +8,7 @@ import com.quotaflow.billing.controller.ChatCompletionController;
 import com.quotaflow.billing.service.BillingEventPublisher;
 import com.quotaflow.billing.service.BillingMetrics;
 import com.quotaflow.billing.service.BillingOutboxRelayService;
+import com.quotaflow.billing.service.RedisQuotaEngine;
 import com.quotaflow.billing.service.ChatCompletionProxyService;
 import com.quotaflow.billing.service.WalletReconciliationService;
 import com.quotaflow.billing.service.WalletService;
@@ -232,9 +233,32 @@ class BillingProductionGuardsTest {
                 "gpt-6.1-sol", List.of(new ChatCompletionRequest.Message("user", "hi")), 32, 0.0, false, null
         );
         QuotaFlowException ex = assertThrows(QuotaFlowException.class, () ->
-                controller.chatCompletions(null, null, 60000, 1000L, "req-unauth", null, req, new MockHttpServletResponse())
+                controller.chatCompletions(null, null, 60000, 0, 1000L, "req-unauth", null, req, new MockHttpServletResponse())
         );
         assertEquals(ErrorCode.UNAUTHORIZED, ex.errorCode());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void redisQuotaEngineActiveSummaryUsesLuaAndFailsClosed() {
+        org.springframework.data.redis.core.StringRedisTemplate redis =
+                org.mockito.Mockito.mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        RedisQuotaEngine engine = new RedisQuotaEngine(redis, 3600L);
+
+        when(redis.execute(
+                org.mockito.ArgumentMatchers.any(org.springframework.data.redis.core.script.RedisScript.class),
+                org.mockito.ArgumentMatchers.eq(List.of(RedisQuotaEngine.activeReserveKey(7L))),
+                org.mockito.ArgumentMatchers.eq(QuotaFlowConstants.REDIS_RESERVE_PREFIX)
+        )).thenReturn(List.of(2L, 4500L));
+
+        assertEquals(2L, engine.countActiveReservations(7L));
+        when(redis.execute(
+                org.mockito.ArgumentMatchers.any(org.springframework.data.redis.core.script.RedisScript.class),
+                org.mockito.ArgumentMatchers.eq(List.of(RedisQuotaEngine.activeReserveKey(7L))),
+                org.mockito.ArgumentMatchers.eq(QuotaFlowConstants.REDIS_RESERVE_PREFIX)
+        )).thenThrow(new IllegalStateException("redis down"));
+
+        assertThrows(IllegalStateException.class, () -> engine.sumActiveReservedMicroUsd(7L));
     }
 
     @Test

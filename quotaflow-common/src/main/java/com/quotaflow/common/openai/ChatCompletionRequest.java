@@ -108,7 +108,7 @@ public record ChatCompletionRequest(
                 parallelToolCalls,
                 responseFormat,
                 thinking,
-                maxCompletionTokens
+                null
         );
     }
 

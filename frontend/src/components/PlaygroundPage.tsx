@@ -1,19 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
-import { Copy, Play } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Play } from 'lucide-react';
 import { ModelPricingEntity, formatChannelName, formatUsd } from '../api/client';
+import { ReceiptPanel, ReceiptState } from './playground/ReceiptPanel';
+import { SdkSnippetPanel } from './playground/SdkSnippetPanel';
 
 interface PlaygroundPageProps {
   models: ModelPricingEntity[];
   onNotify: (msg: string, isError?: boolean) => void;
   onCompleted: () => void;
-}
-
-interface ReceiptState {
-  status: string;
-  channel: string;
-  tokens: string;
-  cost: string;
-  balance: string;
 }
 
 const PRESET_KEYS = [
@@ -22,7 +16,7 @@ const PRESET_KEYS = [
 ];
 
 export function PlaygroundPage({ models, onNotify, onCompleted }: PlaygroundPageProps) {
-  const activeModels = models.filter((m) => m.enabled);
+  const activeModels = useMemo(() => models.filter((m) => m.enabled), [models]);
   const [apiKey, setApiKey] = useState(PRESET_KEYS[0].value);
   const [model, setModel] = useState(activeModels[0]?.modelName || 'gpt-6.1-sol');
 
@@ -31,20 +25,37 @@ export function PlaygroundPage({ models, onNotify, onCompleted }: PlaygroundPage
       setModel(activeModels[0].modelName);
     }
   }, [activeModels, model]);
+
   const [maxTokens, setMaxTokens] = useState(128);
   const [idempotencyKey, setIdempotencyKey] = useState('');
   const [streamMode, setStreamMode] = useState(false);
   const [prompt, setPrompt] = useState('总结第四季度业务核心指标，并指出异常波动项。');
-  const [snippetTab, setSnippetTab] = useState<'python' | 'curl'>('python');
   const [running, setRunning] = useState(false);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const refreshTimersRef = useRef<number[]>([]);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
+    const timers = refreshTimersRef.current;
     return () => {
-      // Abort any in-flight SSE stream when leaving Playground to avoid silent background billing
+      mountedRef.current = false;
       abortControllerRef.current?.abort();
+      for (const t of timers) {
+        window.clearTimeout(t);
+      }
+      timers.length = 0;
     };
   }, []);
+
+  const scheduleCompleted = (delayMs: number) => {
+    const timer = window.setTimeout(() => {
+      refreshTimersRef.current = refreshTimersRef.current.filter((t) => t !== timer);
+      if (mountedRef.current) onCompleted();
+    }, delayMs);
+    refreshTimersRef.current.push(timer);
+  };
+
   const [output, setOutput] = useState('点击发送请求，实时查看 OpenAI 兼容返回内容与计费回执。');
   const [receipt, setReceipt] = useState<ReceiptState>({
     status: '-',
@@ -54,7 +65,12 @@ export function PlaygroundPage({ models, onNotify, onCompleted }: PlaygroundPage
     balance: '-',
   });
 
-  async function runSingleCall(overridePrompt?: string, overrideKey?: string, overrideIdem?: string, forceStream?: boolean) {
+  async function runSingleCall(
+    overridePrompt?: string,
+    overrideKey?: string,
+    overrideIdem?: string,
+    forceStream?: boolean,
+  ): Promise<{ aborted: boolean }> {
     const resolvedPrompt = overridePrompt ?? prompt;
     const resolvedKey = overrideKey ?? apiKey;
     const resolvedIdem = overrideIdem ?? idempotencyKey.trim();
@@ -111,7 +127,7 @@ export function PlaygroundPage({ models, onNotify, onCompleted }: PlaygroundPage
             const delta = frame.choices?.[0]?.delta?.content;
             if (delta) {
               assembled += delta;
-              setOutput(assembled);
+              if (mountedRef.current) setOutput(assembled);
             }
             if (frame.usage) {
               usageSummary = `${frame.usage.prompt_tokens}/${frame.usage.completion_tokens} (${frame.usage.total_tokens})`;
@@ -138,28 +154,32 @@ export function PlaygroundPage({ models, onNotify, onCompleted }: PlaygroundPage
           }
         }
 
+        const sseChannelHeader = res.headers.get('X-QuotaFlow-Channel');
+        const sseChannelLabel = sseChannelHeader ? formatChannelName(sseChannelHeader) : '流式直连';
         if (streamErrorMsg) {
-          setOutput(assembled ? `${assembled}\n\n[流式错误] ${streamErrorMsg}` : `[流式错误] ${streamErrorMsg}`);
-          setReceipt({
-            status: 'SSE Error',
-            channel: res.headers.get('X-QuotaFlow-Channel') || '流式直连',
-            tokens: usageSummary,
-            cost: '按实结算',
-            balance: '刷新后查看',
-          });
-          onNotify(`流式返回错误：${streamErrorMsg}`, true);
-        } else {
+          if (mountedRef.current) {
+            setOutput(assembled ? `${assembled}\n\n[流式错误] ${streamErrorMsg}` : `[流式错误] ${streamErrorMsg}`);
+            setReceipt({
+              status: 'SSE Error',
+              channel: sseChannelLabel,
+              tokens: usageSummary,
+              cost: '按实结算',
+              balance: '刷新后查看',
+            });
+            onNotify(`流式返回错误：${streamErrorMsg}`, true);
+          }
+        } else if (mountedRef.current) {
           setReceipt({
             status: `${res.status} SSE`,
-            channel: res.headers.get('X-QuotaFlow-Channel') || '流式直连',
+            channel: sseChannelLabel,
             tokens: usageSummary,
             cost: '已实时结算',
             balance: '刷新后查看',
           });
           onNotify('流式请求已完成');
         }
-        setTimeout(onCompleted, 450);
-        return;
+        scheduleCompleted(450);
+        return { aborted: false };
       }
 
       const data = await res.json().catch(() => ({}));
@@ -168,42 +188,55 @@ export function PlaygroundPage({ models, onNotify, onCompleted }: PlaygroundPage
       const chHeader = res.headers.get('X-QuotaFlow-Channel') || '-';
       const usage = data.usage;
 
-      setReceipt({
-        status: `HTTP ${res.status}`,
-        channel: formatChannelName(chHeader),
-        tokens: usage ? `${usage.prompt_tokens}/${usage.completion_tokens} (${usage.total_tokens})` : '-',
-        cost: costHeader ? formatUsd(Number(costHeader)) : '$0.000000',
-        balance: balHeader ? formatUsd(Number(balHeader)) : '-',
-      });
-      setOutput(JSON.stringify(data, null, 2));
-      onNotify(res.ok ? `调用成功（${formatChannelName(chHeader)}）` : `返回状态 HTTP ${res.status}`, !res.ok);
-      setTimeout(onCompleted, 450);
+      if (mountedRef.current) {
+        setReceipt({
+          status: `HTTP ${res.status}`,
+          channel: formatChannelName(chHeader),
+          tokens: usage ? `${usage.prompt_tokens}/${usage.completion_tokens} (${usage.total_tokens})` : '-',
+          cost: costHeader ? formatUsd(Number(costHeader)) : '$0.000000',
+          balance: balHeader ? formatUsd(Number(balHeader)) : '-',
+        });
+        setOutput(JSON.stringify(data, null, 2));
+        onNotify(res.ok ? `调用成功（${formatChannelName(chHeader)}）` : `返回状态 HTTP ${res.status}`, !res.ok);
+      }
+      scheduleCompleted(450);
+      return { aborted: false };
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        return;
+        return { aborted: true };
       }
-      const msg = err instanceof Error ? err.message : 'Request failed';
-      setOutput(msg);
-      onNotify(msg, true);
+      if (mountedRef.current) {
+        const msg = err instanceof Error ? err.message : 'Request failed';
+        setOutput(msg);
+        onNotify(msg, true);
+      }
+      return { aborted: false };
     } finally {
-      setRunning(false);
+      if (mountedRef.current) setRunning(false);
     }
   }
 
   async function runIdempotencyScenario() {
     const key = `idem-${Date.now().toString(36)}`;
     setIdempotencyKey(key);
-    await runSingleCall(prompt, apiKey, key, false);
+    const first = await runSingleCall(prompt, apiKey, key, false);
+    if (first.aborted || !mountedRef.current) return;
     await runSingleCall(prompt, apiKey, key, false);
   }
 
   async function runRateLimitBurst() {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setRunning(true);
     const results: string[] = [];
     try {
       for (let i = 1; i <= 6; i++) {
+        if (controller.signal.aborted) break;
         const res = await fetch('/v1/chat/completions', {
           method: 'POST',
+          signal: controller.signal,
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${PRESET_KEYS[1].value}`,
@@ -216,37 +249,23 @@ export function PlaygroundPage({ models, onNotify, onCompleted }: PlaygroundPage
         });
         results.push(`#${i}: HTTP ${res.status}`);
       }
-      setOutput(`限流连发测试（5 次/分租户连续发送 6 次）：\n${results.join('\n')}`);
-      setReceipt({ status: '测试完成', channel: 'gateway', tokens: '-', cost: '-', balance: '-' });
-      onNotify('限流测试已完成');
-      setTimeout(onCompleted, 500);
+      if (mountedRef.current && !controller.signal.aborted) {
+        setOutput(`限流连发测试（5 次/分租户连续发送 6 次）：\n${results.join('\n')}`);
+        setReceipt({ status: '测试完成', channel: 'gateway', tokens: '-', cost: '-', balance: '-' });
+        onNotify('限流测试已完成');
+        scheduleCompleted(500);
+      }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '限流测试失败', true);
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (mountedRef.current) {
+        onNotify(err instanceof Error ? err.message : '限流测试失败', true);
+      }
     } finally {
-      setRunning(false);
+      if (mountedRef.current) setRunning(false);
     }
   }
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8080';
-  const snippet =
-    snippetTab === 'python'
-      ? `from openai import OpenAI
-
-client = OpenAI(
-    base_url="${origin}/v1",
-    api_key="${apiKey}",
-)
-
-resp = client.chat.completions.create(
-    model="${model}",
-    messages=[{"role": "user", "content": "Summarize Q4 metrics"}],
-    max_tokens=${maxTokens},
-    stream=${streamMode ? 'True' : 'False'},
-)`
-      : `curl -X POST ${origin}/v1/chat/completions \\
-  -H "Authorization: Bearer ${apiKey}" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"${model}","messages":[{"role":"user","content":"Hello"}],"max_tokens":${maxTokens},"stream":${streamMode}}'`;
 
   return (
     <div className="page-container">
@@ -388,73 +407,15 @@ resp = client.chat.completions.create(
 
         {/* Right: Response & SDK Snippet */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-          <div className="panel">
-            <div className="panel-header">
-              <h2 className="panel-title">响应与计费回执</h2>
-              <span className="panel-meta mono">{receipt.status}</span>
-            </div>
-            <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14, paddingTop: 4 }}>
-              <div className="receipt-strip">
-                <div className="receipt-cell">
-                  <div className="receipt-label">路由渠道</div>
-                  <div className="receipt-val">{receipt.channel}</div>
-                </div>
-                <div className="receipt-cell">
-                  <div className="receipt-label">Tokens</div>
-                  <div className="receipt-val">{receipt.tokens}</div>
-                </div>
-                <div className="receipt-cell">
-                  <div className="receipt-label">实扣费用</div>
-                  <div className="receipt-val">{receipt.cost}</div>
-                </div>
-                <div className="receipt-cell">
-                  <div className="receipt-label">剩余余额</div>
-                  <div className="receipt-val">{receipt.balance}</div>
-                </div>
-              </div>
-              <pre className="code-block" style={{ maxHeight: 230 }}>
-                {output}
-              </pre>
-            </div>
-          </div>
-
-          <div className="panel">
-            <div className="panel-header">
-              <h2 className="panel-title">快速接入代码</h2>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <div className="segmented">
-                  <button
-                    type="button"
-                    className={snippetTab === 'python' ? 'active' : ''}
-                    onClick={() => setSnippetTab('python')}
-                  >
-                    Python
-                  </button>
-                  <button
-                    type="button"
-                    className={snippetTab === 'curl' ? 'active' : ''}
-                    onClick={() => setSnippetTab('curl')}
-                  >
-                    cURL
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(snippet);
-                    onNotify('已复制接入代码');
-                  }}
-                >
-                  <Copy />
-                  <span>复制</span>
-                </button>
-              </div>
-            </div>
-            <div className="panel-body" style={{ paddingTop: 4 }}>
-              <pre className="code-block">{snippet}</pre>
-            </div>
-          </div>
+          <ReceiptPanel receipt={receipt} output={output} />
+          <SdkSnippetPanel
+            origin={origin}
+            apiKey={apiKey}
+            model={model}
+            maxTokens={maxTokens}
+            streamMode={streamMode}
+            onNotify={onNotify}
+          />
         </div>
       </div>
     </div>

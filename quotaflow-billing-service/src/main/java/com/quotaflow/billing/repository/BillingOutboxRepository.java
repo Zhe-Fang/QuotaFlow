@@ -33,6 +33,9 @@ public interface BillingOutboxRepository extends JpaRepository<BillingOutboxEnti
 
     long countByStatus(String status);
 
+    @Query("SELECT o.status, COUNT(o) FROM BillingOutboxEntity o GROUP BY o.status")
+    List<Object[]> countGroupedByStatus();
+
     @Modifying
     @Transactional
     @Query(value = """

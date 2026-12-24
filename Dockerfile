@@ -19,6 +19,8 @@ COPY quotaflow-tenant-service/pom.xml quotaflow-tenant-service/pom.xml
 COPY quotaflow-billing-service/pom.xml quotaflow-billing-service/pom.xml
 COPY quotaflow-ledger-service/pom.xml quotaflow-ledger-service/pom.xml
 COPY quotaflow-gateway/pom.xml quotaflow-gateway/pom.xml
+RUN --mount=type=cache,target=/root/.m2 mvn -B -q dependency:go-offline || true
+
 COPY quotaflow-common/src quotaflow-common/src
 COPY quotaflow-tenant-service/src quotaflow-tenant-service/src
 COPY quotaflow-billing-service/src quotaflow-billing-service/src
@@ -27,7 +29,7 @@ COPY quotaflow-gateway/src quotaflow-gateway/src
 
 FROM maven-base AS backend-builder
 ARG MODULE
-RUN mvn -B -DskipTests -pl "${MODULE}" -am package && \
+RUN --mount=type=cache,target=/root/.m2 mvn -B -DskipTests -pl "${MODULE}" -am package && \
     cp "${MODULE}"/target/"${MODULE}"-*.jar /workspace/app.jar
 
 FROM eclipse-temurin:21-jre-alpine AS backend
@@ -38,8 +40,9 @@ USER quotaflow
 ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "/app/app.jar"]
 
 FROM maven-base AS gateway-builder
+RUN rm -rf quotaflow-gateway/src/main/resources/static
 COPY --from=frontend-builder /workspace/quotaflow-gateway/src/main/resources/static quotaflow-gateway/src/main/resources/static
-RUN mvn -B -DskipTests -pl quotaflow-gateway -am package && \
+RUN --mount=type=cache,target=/root/.m2 mvn -B -DskipTests -pl quotaflow-gateway -am package && \
     cp quotaflow-gateway/target/quotaflow-gateway-*.jar /workspace/app.jar
 
 FROM eclipse-temurin:21-jre-alpine AS gateway

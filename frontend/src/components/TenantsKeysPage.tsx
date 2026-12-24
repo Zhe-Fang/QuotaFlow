@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Copy } from 'lucide-react';
 import {
   ApiKeyEntity,
   IssuedApiKey,
   TenantEntity,
   apiJson,
+  buildTenantNameMap,
   copyToClipboard,
+  formatNum,
   formatShortUsd,
   isApiKeyActive,
 } from '../api/client';
@@ -25,6 +27,7 @@ export function TenantsKeysPage({ tenants, keys, onRefresh, onNotify }: TenantsK
   const [rpmLimit, setRpmLimit] = useState('60');
   const [tpmLimit, setTpmLimit] = useState('60000');
   const [issuedKey, setIssuedKey] = useState<IssuedApiKey | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (tenants.length > 0 && !tenants.some((t) => t.id === keyTenantId)) {
@@ -32,11 +35,14 @@ export function TenantsKeysPage({ tenants, keys, onRefresh, onNotify }: TenantsK
     }
   }, [tenants, keyTenantId]);
 
-  const nameOfTenant = (id: number) => tenants.find((t) => t.id === id)?.name || `租户 #${id}`;
+  const tenantNames = useMemo(() => buildTenantNameMap(tenants), [tenants]);
+  const nameOfTenant = (id: number) => tenantNames.get(Number(id)) || `租户 #${id}`;
 
   async function handleCreateTenant() {
+    if (submitting) return;
     if (!tenantName.trim()) return onNotify('请填写租户名称', true);
     const alertThresholdMicroUsd = Math.max(0, Math.round((Number(thresholdUsd) || 0) * 1_000_000));
+    setSubmitting(true);
     try {
       const created = await apiJson<TenantEntity>('/api/tenant/tenants', {
         method: 'POST',
@@ -52,13 +58,17 @@ export function TenantsKeysPage({ tenants, keys, onRefresh, onNotify }: TenantsK
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '创建租户失败', true);
+    } finally {
+      setSubmitting(false);
     }
   }
 
   async function handleIssueKey() {
+    if (submitting) return;
     if (!keyName.trim()) return onNotify('请填写密钥名称', true);
     const parsedRpm = Math.max(1, Math.floor(Number(rpmLimit) || 60));
     const parsedTpm = Math.max(100, Math.floor(Number(tpmLimit) || 60000));
+    setSubmitting(true);
     try {
       const res = await apiJson<IssuedApiKey>('/api/tenant/keys', {
         method: 'POST',
@@ -75,16 +85,22 @@ export function TenantsKeysPage({ tenants, keys, onRefresh, onNotify }: TenantsK
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '签发密钥失败', true);
+    } finally {
+      setSubmitting(false);
     }
   }
 
   async function handleDisableKey(id: number) {
+    if (submitting) return;
+    setSubmitting(true);
     try {
       await apiJson(`/api/tenant/keys/${id}/disable`, { method: 'POST' });
       onNotify(`密钥 #${id} 已吊销`);
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '吊销密钥失败', true);
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -260,7 +276,7 @@ export function TenantsKeysPage({ tenants, keys, onRefresh, onNotify }: TenantsK
                       </td>
                       <td className="mono">{k.keyPrefix}</td>
                       <td className="mono">
-                        {k.rpmLimit} RPM / {(k.tpmLimit ?? 60000).toLocaleString('en-US')} TPM
+                        {formatNum(k.rpmLimit)} RPM / {formatNum(k.tpmLimit ?? 60000)} TPM
                       </td>
                       <td className="mono">{formatShortUsd(tenant?.alertThresholdMicroUsd ?? 0)}</td>
                       <td>
@@ -274,6 +290,7 @@ export function TenantsKeysPage({ tenants, keys, onRefresh, onNotify }: TenantsK
                           <button
                             type="button"
                             className="text-action danger"
+                            disabled={submitting}
                             onClick={() => handleDisableKey(k.id)}
                           >
                             吊销

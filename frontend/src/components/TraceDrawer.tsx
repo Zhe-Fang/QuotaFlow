@@ -1,7 +1,9 @@
+import { useMemo } from 'react';
 import { X } from 'lucide-react';
 import {
   TenantEntity,
   UsageRecord,
+  buildTenantNameMap,
   formatChannelName,
   formatStatusLabel,
   formatTime,
@@ -15,8 +17,9 @@ interface TraceDrawerProps {
 }
 
 export function TraceDrawer({ record, tenants, onClose }: TraceDrawerProps) {
+  const tenantNames = useMemo(() => buildTenantNameMap(tenants), [tenants]);
   if (!record) return null;
-  const tenant = tenants.find((t) => Number(t.id) === Number(record.tenantId));
+  const tenantName = tenantNames.get(Number(record.tenantId));
   const refundMicro = Math.max(0, record.reservedMicroUsd - record.actualCostMicroUsd);
 
   return (
@@ -48,7 +51,7 @@ export function TraceDrawer({ record, tenants, onClose }: TraceDrawerProps) {
             <div className="kv-row">
               <span className="kv-key">所属租户</span>
               <span className="kv-val">
-                {tenant ? tenant.name : `租户 #${record.tenantId}`}{' '}
+                {tenantName || `租户 #${record.tenantId}`}{' '}
                 <span className="mono" style={{ color: 'var(--text-muted)' }}>
                   (#{record.tenantId} · 密钥 #{record.apiKeyId})
                 </span>
